@@ -1,6 +1,5 @@
 package com.geshi.linguaread.ui
 
-import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
@@ -13,13 +12,11 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.ui.theme.LinguaReadTheme
 
-// Временный список тестовых книг (в будущем будем загружать настоящие .fb2 файлы)
 val sampleBooks = listOf(
     Book("1", "The Hobbit", "J.R.R. Tolkien", "EN", 35),
     Book("2", "Harry Potter and the Philosopher's Stone", "J.K. Rowling", "EN", 80),
@@ -29,14 +26,12 @@ val sampleBooks = listOf(
     Book("6", "Don Quijote de la Mancha", "Miguel de Cervantes", "ES", 5)
 )
 
-// @OptIn нужен, потому что компонент TopAppBar в Material 3 пока помечен как экспериментальный
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(books: List<Book>) {
-    // Получаем доступ к системе Android, чтобы показать всплывающее сообщение (Toast)
-    val context = LocalContext.current
-
-    // Scaffold — это «каркас» экрана: сверху шапка (topBar), под ней — основной контент
+fun LibraryScreen(
+    books: List<Book>,
+    onBookClick: (Book) -> Unit // функция, которая вызовется при клике на книгу
+) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -44,26 +39,17 @@ fun LibraryScreen(books: List<Book>) {
             )
         }
     ) { innerPadding ->
-        // LazyColumn — прокручиваемый список (рисует только те карточки, которые видны на экране)
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding), // отступ сверху, чтобы список не залез под шапку
-            contentPadding = PaddingValues(16.dp), // отступы по краям списка
-            verticalArrangement = Arrangement.spacedBy(12.dp) // расстояние 12dp между карточками
+                .padding(innerPadding),
+            contentPadding = PaddingValues(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Для каждой книги из списка рисуем BookCard
             items(books) { book ->
                 BookCard(
                     book = book,
-                    onClick = {
-                        // При нажатии показываем всплывающую плашку внизу экрана
-                        Toast.makeText(
-                            context,
-                            "Открыта книга: ${book.title}",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
+                    onClick = { onBookClick(book) } // передаём нажатую книгу наверх
                 )
             }
         }
@@ -74,6 +60,9 @@ fun LibraryScreen(books: List<Book>) {
 @Composable
 fun LibraryScreenPreview() {
     LinguaReadTheme {
-        LibraryScreen(books = sampleBooks)
+        LibraryScreen(
+            books = sampleBooks,
+            onBookClick = {}
+        )
     }
 }
