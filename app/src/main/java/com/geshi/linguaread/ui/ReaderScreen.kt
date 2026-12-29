@@ -71,11 +71,13 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.geshi.linguaread.data.ReaderFontStyle
 import com.geshi.linguaread.data.ReaderSettingsState
+import com.geshi.linguaread.data.ReaderTextAlign
 import com.geshi.linguaread.data.ReaderThemeMode
 import com.geshi.linguaread.data.translateText
 import com.geshi.linguaread.model.Book
@@ -181,7 +183,7 @@ fun ReaderScreen(
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
 
-    // Ключ book.id обязателен: при открытии другой книги всё выделение и лэйауты старые
+    // Ключ book.id обязателен: при открытии другой книги выделение и лэйауты старые
     val paragraphLayouts = remember(book.id) { mutableMapOf<Int, TextLayoutResult>() }
 
     var currentSelection by remember(book.id) { mutableStateOf<TextSelection?>(null) }
@@ -367,6 +369,7 @@ fun ReaderScreen(
         settings.themeMode.textColor
     }
     val readerFontFamily = settings.fontStyle.fontFamily
+    val readerTextAlign: TextAlign = settings.textAlign.compose
 
     Scaffold(
         containerColor = readerBackground,
@@ -492,7 +495,9 @@ fun ReaderScreen(
                     Text(
                         text = book.author,
                         style = MaterialTheme.typography.labelLarge,
-                        color = readerTextColor.copy(alpha = 0.7f)
+                        color = readerTextColor.copy(alpha = 0.7f),
+                        textAlign = readerTextAlign,
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
 
@@ -539,6 +544,7 @@ fun ReaderScreen(
                             fontSizeSp = settings.fontSizeSp,
                             fontFamily = readerFontFamily,
                             textColor = readerTextColor,
+                            textAlign = readerTextAlign,
                             startOffset = startOff,
                             endOffset = endOff,
                             highlightColor = highlightColor,
@@ -725,6 +731,48 @@ fun ReaderScreen(
                                 onSettingsChange(settings.copy(fontSizeSp = newSize))
                             }
                         ) { Text("A+") }
+                    }
+                }
+
+                // --- ВЫРАВНИВАНИЕ ТЕКСТА ---
+                Column {
+                    Text(text = "Выравнивание", style = MaterialTheme.typography.bodyLarge)
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ReaderTextAlign.entries.forEach { align ->
+                            val isSelected = (settings.textAlign == align)
+                            if (isSelected) {
+                                Button(
+                                    onClick = { onSettingsChange(settings.copy(textAlign = align)) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = align.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { onSettingsChange(settings.copy(textAlign = align)) },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = align.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -974,6 +1022,7 @@ private fun ReaderParagraph(
     fontSizeSp: Float,
     fontFamily: androidx.compose.ui.text.font.FontFamily,
     textColor: Color,
+    textAlign: TextAlign,
     startOffset: Int?,
     endOffset: Int?,
     highlightColor: Color,
@@ -998,6 +1047,7 @@ private fun ReaderParagraph(
         fontFamily = fontFamily,
         fontSize = fontSizeSp.sp,
         lineHeight = (fontSizeSp * 1.45f).sp,
+        textAlign = textAlign,
         onTextLayout = onTextLayoutReady,
         modifier = Modifier.fillMaxWidth()
     )

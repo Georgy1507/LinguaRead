@@ -38,6 +38,8 @@ android {
 }
 
 dependencies {
+    // Перевод на устройстве (ML Kit)
+    implementation("com.google.mlkit:translate:17.0.3")
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.compose.material3)

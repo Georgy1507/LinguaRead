@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Typeface
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextAlign
 
 enum class ReaderThemeMode(
     val title: String,
@@ -101,10 +102,23 @@ enum class ReaderFontStyle(
     CURSIVE("Рукописный", FontFamily.Cursive)
 }
 
+// Выравнивание текста в читалке
+enum class ReaderTextAlign(
+    val title: String,
+    val compose: TextAlign
+) {
+    LEFT("Слева", TextAlign.Start),
+    CENTER("Центр", TextAlign.Center),
+    JUSTIFY("Ширина", TextAlign.Justify),
+    RIGHT("Справа", TextAlign.End)
+}
+
 data class ReaderSettingsState(
     val fontSizeSp: Float = 18f,
     val fontStyle: ReaderFontStyle = ReaderFontStyle.SERIF,
-    val themeMode: ReaderThemeMode = ReaderThemeMode.SYSTEM
+    val themeMode: ReaderThemeMode = ReaderThemeMode.SYSTEM,
+    // По умолчанию — по ширине, как в бумажной книге
+    val textAlign: ReaderTextAlign = ReaderTextAlign.JUSTIFY
 )
 
 class ReaderSettings(context: Context) {
@@ -118,7 +132,16 @@ class ReaderSettings(context: Context) {
         val theme = ReaderThemeMode.entries.firstOrNull {
             it.name == prefs.getString("theme_mode", ReaderThemeMode.SYSTEM.name)
         } ?: ReaderThemeMode.SYSTEM
-        return ReaderSettingsState(fontSizeSp = size, fontStyle = font, themeMode = theme)
+        val align = ReaderTextAlign.entries.firstOrNull {
+            it.name == prefs.getString("text_align", ReaderTextAlign.JUSTIFY.name)
+        } ?: ReaderTextAlign.JUSTIFY
+
+        return ReaderSettingsState(
+            fontSizeSp = size,
+            fontStyle = font,
+            themeMode = theme,
+            textAlign = align
+        )
     }
 
     fun save(state: ReaderSettingsState) {
@@ -126,6 +149,7 @@ class ReaderSettings(context: Context) {
             .putFloat("font_size", state.fontSizeSp)
             .putString("font_style", state.fontStyle.name)
             .putString("theme_mode", state.themeMode.name)
+            .putString("text_align", state.textAlign.name)
             .apply()
     }
 }

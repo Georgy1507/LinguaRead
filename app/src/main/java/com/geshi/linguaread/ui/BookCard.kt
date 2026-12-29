@@ -1,6 +1,8 @@
 package com.geshi.linguaread.ui
 
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -22,19 +24,29 @@ import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.ui.theme.LinguaReadTheme
 
 // @Composable — это функция, которая рисует кусочек экрана (виджет)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BookCard(
-    book: Book,                  // данные книги, которые нужно нарисовать
-    onClick: () -> Unit,         // действие, которое сработает при нажатии на карточку
-    modifier: Modifier = Modifier // настройки расположения/отступов снаружи
+    book: Book, // данные книги, которые нужно нарисовать
+    onClick: () -> Unit, // действие при обычном нажатии
+    modifier: Modifier = Modifier, // настройки расположения/отступов снаружи
+    onLongClick: () -> Unit = {} // действие при долгом нажатии (удаление)
 ) {
     // ElevatedCard — стандартная карточка с лёгкой тенью из Material 3
     ElevatedCard(
-        onClick = onClick,
         modifier = modifier.fillMaxWidth()
     ) {
-        // Column складывает элементы внутри друг ПОД другом (сверху вниз)
-        Column(modifier = Modifier.padding(16.dp)) {
+        // Column складывает элементы внутри друг ПОД другом (сверху вниз).
+        // combinedClickable умеет и обычное нажатие, и долгое.
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = onLongClick
+                )
+                .padding(16.dp)
+        ) {
 
             // Row выстраивает элементы в строку СЛЕВА НАПРАВО:
             // слева — название книги, справа — бейдж языка ("EN")

@@ -14,7 +14,10 @@ data class Book(
     val totalParagraphs: Int = 0,
     val paragraphs: List<String> = emptyList(),
     val chapters: List<Chapter> = emptyList(),
-    val images: List<BookImage> = emptyList()
+    val images: List<BookImage> = emptyList(),
+    // SHA-256 содержимого файла, из которого книга импортирована.
+    // Нужен, чтобы один и тот же файл не добавлялся в библиотеку дважды.
+    val sourceHash: String = ""
 ) {
     val progressPercent: Int
         get() = if (totalParagraphs <= 0) {

@@ -13,6 +13,7 @@ import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileInputStream
 import java.net.URLDecoder
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 private data class EpubManifestItem(
@@ -32,110 +33,157 @@ fun importBook(context: Context, uri: Uri): Book {
             }
         } ?: throw IllegalStateException("Не удалось открыть файл")
 
-        val isZip = isZipFile(tempFile)
-        val lowerName = originalFileName.lowercase()
+        // Хеш содержимого: по нему узнаём, что эта книга уже есть в библиотеке
+        val contentHash = sha256Hex(tempFile)
 
-        if (isZip) {
-            ZipFile(tempFile).use { zip ->
-                val entryNames = zip.entries().asSequence().map { it.name }.toList()
-                val lowerEntries = entryNames.map { it.lowercase() }
+        val parsed = parseImportedFile(context, tempFile, originalFileName)
+        return fixLanguageIfUnknown(parsed).copy(sourceHash = contentHash)
+    } finally {
+        tempFile.delete()
+    }
+}
 
-                // 1. Сначала проверяем сигнатуры EPUB и DOCX (защита от Calibre bookmarks и т.п.)
-                val isEpub = lowerEntries.any { it == "meta-inf/container.xml" }
-                if (isEpub || lowerName.endsWith(".epub") || lowerName.endsWith(".epub.zip")) {
-                    return parseEpub(zip, originalFileName)
-                }
+/**
+ * У .txt и .docx язык раньше был зашит как "en", у EPUB без <dc:language> — тоже.
+ * Из-за этого французская книга уходила в переводчик как английская.
+ * Если язык остался дефолтным — определяем его по первым абзацам текста.
+ */
+private fun fixLanguageIfUnknown(book: Book): Book {
+    if (book.language.isNotBlank() && book.language != "en") return book
 
-                val isDocx = lowerEntries.any { it == "word/document.xml" }
-                if (isDocx || lowerName.endsWith(".docx") || lowerName.endsWith(".docx.zip")) {
-                    return parseDocx(zip, originalFileName)
-                }
+    val sample = book.paragraphs.asSequence()
+        .filter { !it.startsWith("[[IMG:") }
+        .take(80)
+        .joinToString(" ")
+    if (sample.isBlank()) return book
 
-                if (lowerName.endsWith(".doc")) {
-                    throw IllegalStateException(
-                        "Старый формат .doc (Word 97–2003) не поддерживается. Пересохрани файл в .docx."
-                    )
-                }
+    val detected = LanguageDetector.detect(sample, book.language)
+    return if (detected != book.language) {
+        book.copy(language = detected)
+    } else {
+        book
+    }
+}
 
-                // 2. Ищем книгу внутри обычного ZIP (fb2, epub, docx, txt)
-                val candidates = entryNames.filter { name ->
-                    !name.endsWith("/") &&
-                            !name.startsWith("__MACOSX/") &&
-                            !name.startsWith("META-INF/", ignoreCase = true) &&
-                            !name.substringAfterLast('/').lowercase().startsWith("calibre_bookmarks")
-                }
+private fun parseImportedFile(
+    context: Context,
+    tempFile: File,
+    originalFileName: String
+): Book {
+    val isZip = isZipFile(tempFile)
+    val lowerName = originalFileName.lowercase()
 
-                val innerBookEntry = candidates.firstOrNull { name ->
-                    val low = name.lowercase()
-                    low.endsWith(".fb2") || low.endsWith(".epub") ||
-                            low.endsWith(".docx") || low.endsWith(".txt")
-                } ?: candidates.singleOrNull()
-                ?: throw IllegalStateException("В ZIP-архиве не найден файл книги (.fb2, .epub, .docx, .txt)")
+    if (isZip) {
+        ZipFile(tempFile).use { zip ->
+            val entryNames = zip.entries().asSequence().map { it.name }.toList()
+            val lowerEntries = entryNames.map { it.lowercase() }
 
-                val innerFile = File(context.cacheDir, "inner_${System.currentTimeMillis()}")
-                try {
-                    val entry = zip.getEntry(innerBookEntry)
-                        ?: throw IllegalStateException("Файл внутри архива не найден")
-                    zip.getInputStream(entry).use { input ->
-                        innerFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
-                    }
-
-                    val innerName = innerBookEntry.substringAfterLast('/')
-                    val innerLower = innerName.lowercase()
-
-                    return when {
-                        innerLower.endsWith(".fb2") || looksLikeFb2(innerFile) -> {
-                            val parsed = FileInputStream(innerFile).use { Fb2Parser.parseFb2(it) }
-                            parsed.copy(title = fallbackTitle(parsed.title, innerName))
-                        }
-                        innerLower.endsWith(".epub") -> {
-                            ZipFile(innerFile).use { innerZip ->
-                                parseEpub(innerZip, innerName)
-                            }
-                        }
-                        innerLower.endsWith(".docx") -> {
-                            ZipFile(innerFile).use { innerZip ->
-                                parseDocx(innerZip, innerName)
-                            }
-                        }
-                        innerLower.endsWith(".doc") -> {
-                            throw IllegalStateException(
-                                "Старый формат .doc не поддерживается. Пересохрани файл в .docx."
-                            )
-                        }
-                        else -> {
-                            parseTxt(innerFile, innerName)
-                        }
-                    }
-                } finally {
-                    innerFile.delete()
-                }
+            // 1. Сначала проверяем сигнатуры EPUB и DOCX (защита от Calibre bookmarks и т.п.)
+            val isEpub = lowerEntries.any { it == "meta-inf/container.xml" }
+            if (isEpub || lowerName.endsWith(".epub") || lowerName.endsWith(".epub.zip")) {
+                return parseEpub(zip, originalFileName)
             }
-        }
 
-        // Не ZIP — обычный файл
-        return when {
-            lowerName.endsWith(".fb2") || looksLikeFb2(tempFile) -> {
-                val parsed = FileInputStream(tempFile).use { Fb2Parser.parseFb2(it) }
-                parsed.copy(title = fallbackTitle(parsed.title, originalFileName))
+            val isDocx = lowerEntries.any { it == "word/document.xml" }
+            if (isDocx || lowerName.endsWith(".docx") || lowerName.endsWith(".docx.zip")) {
+                return parseDocx(zip, originalFileName)
             }
-            lowerName.endsWith(".txt") -> {
-                parseTxt(tempFile, originalFileName)
-            }
-            lowerName.endsWith(".doc") -> {
+
+            if (lowerName.endsWith(".doc")) {
                 throw IllegalStateException(
                     "Старый формат .doc (Word 97–2003) не поддерживается. Пересохрани файл в .docx."
                 )
             }
-            else -> {
-                // Пробуем как текст
-                parseTxt(tempFile, originalFileName)
+
+            // 2. Ищем книгу внутри обычного ZIP (fb2, epub, docx, txt)
+            val candidates = entryNames.filter { name ->
+                !name.endsWith("/") &&
+                        !name.startsWith("__MACOSX/") &&
+                        !name.startsWith("META-INF/", ignoreCase = true) &&
+                        !name.substringAfterLast('/').lowercase().startsWith("calibre_bookmarks")
+            }
+
+            val innerBookEntry = candidates.firstOrNull { name ->
+                val low = name.lowercase()
+                low.endsWith(".fb2") || low.endsWith(".epub") ||
+                        low.endsWith(".docx") || low.endsWith(".txt") ||
+                        low.endsWith(".mobi") || low.endsWith(".azw") || low.endsWith(".prc")
+            } ?: candidates.singleOrNull()
+            ?: throw IllegalStateException("В ZIP-архиве не найден файл книги (.fb2, .epub, .docx, .txt, .mobi)")
+
+            val innerFile = File(context.cacheDir, "inner_${System.currentTimeMillis()}")
+            try {
+                val entry = zip.getEntry(innerBookEntry)
+                    ?: throw IllegalStateException("Файл внутри архива не найден")
+                zip.getInputStream(entry).use { input ->
+                    innerFile.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                }
+
+                val innerName = innerBookEntry.substringAfterLast('/')
+                val innerLower = innerName.lowercase()
+
+                return when {
+                    innerLower.endsWith(".fb2") || looksLikeFb2(innerFile) -> {
+                        val parsed = FileInputStream(innerFile).use { Fb2Parser.parseFb2(it) }
+                        parsed.copy(title = fallbackTitle(parsed.title, innerName))
+                    }
+                    innerLower.endsWith(".epub") -> {
+                        ZipFile(innerFile).use { innerZip ->
+                            parseEpub(innerZip, innerName)
+                        }
+                    }
+                    innerLower.endsWith(".docx") -> {
+                        ZipFile(innerFile).use { innerZip ->
+                            parseDocx(innerZip, innerName)
+                        }
+                    }
+                    innerLower.endsWith(".doc") -> {
+                        throw IllegalStateException(
+                            "Старый формат .doc не поддерживается. Пересохрани файл в .docx."
+                        )
+                    }
+                    innerLower.endsWith(".mobi") ||
+                            innerLower.endsWith(".azw") ||
+                            innerLower.endsWith(".prc") ||
+                            looksLikeMobi(innerFile) -> {
+                        parseMobi(innerFile, innerName)
+                    }
+                    else -> {
+                        parseTxt(innerFile, innerName)
+                    }
+                }
+            } finally {
+                innerFile.delete()
             }
         }
-    } finally {
-        tempFile.delete()
+    }
+
+    // Не ZIP — обычный файл
+    return when {
+        lowerName.endsWith(".fb2") || looksLikeFb2(tempFile) -> {
+            val parsed = FileInputStream(tempFile).use { Fb2Parser.parseFb2(it) }
+            parsed.copy(title = fallbackTitle(parsed.title, originalFileName))
+        }
+        lowerName.endsWith(".mobi") ||
+                lowerName.endsWith(".azw") ||
+                lowerName.endsWith(".prc") ||
+                looksLikeMobi(tempFile) -> {
+            parseMobi(tempFile, originalFileName)
+        }
+        lowerName.endsWith(".txt") -> {
+            parseTxt(tempFile, originalFileName)
+        }
+        lowerName.endsWith(".doc") -> {
+            throw IllegalStateException(
+                "Старый формат .doc (Word 97–2003) не поддерживается. Пересохрани файл в .docx."
+            )
+        }
+        else -> {
+            // Пробуем как текст
+            parseTxt(tempFile, originalFileName)
+        }
     }
 }
 
@@ -557,6 +605,19 @@ private fun parseTxt(file: File, fileName: String): Book {
 }
 
 // ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
+
+private fun sha256Hex(file: File): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    FileInputStream(file).use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (true) {
+            val read = input.read(buffer)
+            if (read <= 0) break
+            digest.update(buffer, 0, read)
+        }
+    }
+    return digest.digest().joinToString("") { "%02x".format(it) }
+}
 
 private fun resolveDisplayName(context: Context, uri: Uri): String {
     var name = "book"

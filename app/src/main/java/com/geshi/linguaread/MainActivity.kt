@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -17,6 +18,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import com.geshi.linguaread.data.BookStorage
 import com.geshi.linguaread.data.ReaderSettings
+import com.geshi.linguaread.data.prepareTranslation
 import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.ui.LibraryScreen
 import com.geshi.linguaread.ui.ReaderScreen
@@ -59,6 +61,11 @@ fun LinguaReadApp() {
             val currentBook = selectedBook
             when {
                 currentBook != null -> {
+                    // Пока книгу открыли и листают первые абзацы — тихо качаем модель перевода
+                    LaunchedEffect(currentBook.id) {
+                        prepareTranslation(currentBook.language)
+                    }
+
                     ReaderScreen(
                         book = currentBook,
                         imagesDir = bookStorage.getBookImagesDir(currentBook.id),
@@ -124,8 +131,14 @@ fun LinguaReadApp() {
                             )
                         },
                         onBookLoaded = { importedBook ->
-                            val bookId = if (importedBook.id > 0L) {
-                                importedBook.id
+                            val existing = bookStorage.findBookForImport(
+                                hash = importedBook.sourceHash,
+                                title = importedBook.title,
+                                author = importedBook.author
+                            )
+
+                            val bookId = if (existing != null) {
+                                existing.id
                             } else {
                                 bookStorage.saveBook(importedBook)
                             }
@@ -137,19 +150,37 @@ fun LinguaReadApp() {
                                     Toast.LENGTH_LONG
                                 ).show()
                             } else {
+                                if (existing != null) {
+                                    Toast.makeText(
+                                        context,
+                                        "Книга уже в библиотеке — открываю на том же месте",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
                                 books = bookStorage.getAllBooks()
-                                val paragraphs = bookStorage.loadParagraphs(bookId)
-                                val chapters = bookStorage.loadChapters(bookId)
                                 selectedBook = importedBook.copy(
                                     id = bookId,
-                                    paragraphs = paragraphs,
-                                    chapters = chapters
+                                    currentParagraph = existing?.currentParagraph ?: 0,
+                                    paragraphs = bookStorage.loadParagraphs(bookId),
+                                    chapters = bookStorage.loadChapters(bookId)
                                 )
                             }
                         },
                         onOpenVocabulary = {
                             savedWords = bookStorage.getAllSavedWords()
                             showVocabulary = true
+                        },
+                        onDeleteBook = { bookToDelete ->
+                            bookStorage.deleteBook(bookToDelete.id)
+                            books = bookStorage.getAllBooks()
+                            if (selectedBook?.id == bookToDelete.id) {
+                                selectedBook = null
+                            }
+                            Toast.makeText(
+                                context,
+                                "Книга удалена",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     )
                 }

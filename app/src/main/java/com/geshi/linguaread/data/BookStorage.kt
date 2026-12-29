@@ -2,6 +2,7 @@ package com.geshi.linguaread.data
 
 import android.content.ContentValues
 import android.content.Context
+import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.util.Log
@@ -13,7 +14,7 @@ import java.io.File
 
 private const val TAG = "BookStorage"
 private const val DB_NAME = "linguaread.db"
-private const val DB_VERSION = 3
+private const val DB_VERSION = 4
 
 private val BOOKS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS books (
@@ -22,7 +23,8 @@ private val BOOKS_TABLE_SQL = """
         author TEXT NOT NULL,
         language TEXT NOT NULL,
         current_paragraph INTEGER NOT NULL DEFAULT 0,
-        total_paragraphs INTEGER NOT NULL DEFAULT 0
+        total_paragraphs INTEGER NOT NULL DEFAULT 0,
+        content_hash TEXT NOT NULL DEFAULT ''
     )
 """.trimIndent()
 
@@ -49,6 +51,9 @@ class BookStorage(private val context: Context) :
         }
         if (oldVersion < 3) {
             repairBooksTableIfBroken(db)
+        }
+        if (oldVersion < 4) {
+            addContentHashColumnIfMissing(db)
         }
     }
 
@@ -98,7 +103,6 @@ class BookStorage(private val context: Context) :
             db.execSQL(BOOKS_TABLE_SQL)
 
             // Переносим только строки с настоящим id.
-            // Строки с id = 0 бессмысленны: их файлы (0.txt, 0_images) были общими для всех книг.
             db.execSQL(
                 """
                 INSERT INTO books (title, author, language, current_paragraph, total_paragraphs)
@@ -127,6 +131,33 @@ class BookStorage(private val context: Context) :
         }
     }
 
+    private fun addContentHashColumnIfMissing(db: SQLiteDatabase) {
+        val exists = try {
+            db.rawQuery("PRAGMA table_info(books)", null).use { c ->
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(nameIdx).equals("content_hash", ignoreCase = true)) {
+                        found = true
+                    }
+                }
+                found
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось проверить колонку content_hash", e)
+            false
+        }
+
+        if (!exists) {
+            try {
+                db.execSQL("ALTER TABLE books ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
+                Log.d(TAG, "Добавлена колонка content_hash")
+            } catch (e: Exception) {
+                Log.e(TAG, "Не удалось добавить колонку content_hash", e)
+            }
+        }
+    }
+
     fun saveBook(book: Book): Long {
         val values = ContentValues().apply {
             put("title", book.title)
@@ -134,6 +165,7 @@ class BookStorage(private val context: Context) :
             put("language", book.language)
             put("current_paragraph", book.currentParagraph)
             put("total_paragraphs", book.paragraphs.size)
+            put("content_hash", book.sourceHash)
         }
 
         val id = writableDatabase.insert("books", null, values)
@@ -149,6 +181,62 @@ class BookStorage(private val context: Context) :
         return id
     }
 
+    /**
+     * Удаляет книгу из библиотеки: запись в базе, текст, оглавление и картинки.
+     * Записанные слова из словаря остаются — они привязаны к названию книги, а не к её id.
+     */
+    fun deleteBook(bookId: Long) {
+        if (bookId <= 0L) return
+        try {
+            val deleted = writableDatabase.delete("books", "id = ?", arrayOf(bookId.toString()))
+            getBookTextFile(bookId).delete()
+            getBookTocFile(bookId).delete()
+            getBookImagesDir(bookId).deleteRecursively()
+            Log.d(TAG, "Книга id = $bookId удалена (строк из базы: $deleted)")
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось удалить книгу id = $bookId", e)
+        }
+    }
+
+    /**
+     * Ищет уже импортированную книгу.
+     * 1) по хешу содержимого файла — самый надёжный способ;
+     * 2) если хеша нет (книга импортирована старой версией) — по названию и автору.
+     * Из дублей берём ту запись, где прочитано дальше всего.
+     */
+    fun findBookForImport(hash: String, title: String, author: String): Book? {
+        val db = readableDatabase
+
+        if (hash.isNotEmpty()) {
+            db.query(
+                "books",
+                null,
+                "content_hash = ?",
+                arrayOf(hash),
+                null, null,
+                "current_paragraph DESC, id DESC",
+                "1"
+            ).use { c ->
+                if (c.moveToFirst()) return readBook(c)
+            }
+        }
+
+        // Старые записи без хеша: сверяем по названию и автору
+        db.query(
+            "books",
+            null,
+            "title = ? AND author = ? AND (content_hash = '' OR content_hash IS NULL)",
+            arrayOf(title, author),
+            null, null,
+            "current_paragraph DESC, id DESC",
+            "1"
+        ).use { c ->
+            if (c.moveToFirst()) return readBook(c)
+        }
+
+        return null
+    }
+
     fun getAllBooks(): List<Book> {
         val result = mutableListOf<Book>()
         val cursor = readableDatabase.query(
@@ -160,31 +248,36 @@ class BookStorage(private val context: Context) :
 
         cursor.use { c ->
             while (c.moveToNext()) {
-                val id = c.getLong(c.getColumnIndexOrThrow("id"))
-                val title = c.getString(c.getColumnIndexOrThrow("title"))
-                val author = c.getString(c.getColumnIndexOrThrow("author"))
-                val language = c.getString(c.getColumnIndexOrThrow("language"))
-                val current = c.getInt(c.getColumnIndexOrThrow("current_paragraph"))
-                val total = c.getInt(c.getColumnIndexOrThrow("total_paragraphs"))
-
-                if (id <= 0L) {
-                    // Такого быть не должно: значит схема таблицы books сломана
-                    Log.w(TAG, "В books найдена строка с id = $id (title = $title)")
-                }
-
-                result.add(
-                    Book(
-                        id = id,
-                        title = title,
-                        author = author,
-                        language = language,
-                        currentParagraph = current,
-                        totalParagraphs = total
-                    )
-                )
+                result.add(readBook(c))
             }
         }
         return result
+    }
+
+    private fun readBook(c: Cursor): Book {
+        val id = c.getLong(c.getColumnIndexOrThrow("id"))
+        val title = c.getString(c.getColumnIndexOrThrow("title"))
+        val author = c.getString(c.getColumnIndexOrThrow("author"))
+        val language = c.getString(c.getColumnIndexOrThrow("language"))
+        val current = c.getInt(c.getColumnIndexOrThrow("current_paragraph"))
+        val total = c.getInt(c.getColumnIndexOrThrow("total_paragraphs"))
+
+        val hashIndex = c.getColumnIndex("content_hash")
+        val hash = if (hashIndex >= 0) c.getString(hashIndex) ?: "" else ""
+
+        if (id <= 0L) {
+            Log.w(TAG, "В books найдена строка с id = $id (title = $title)")
+        }
+
+        return Book(
+            id = id,
+            title = title,
+            author = author,
+            language = language,
+            currentParagraph = current,
+            totalParagraphs = total,
+            sourceHash = hash
+        )
     }
 
     fun loadParagraphs(bookId: Long): List<String> {
