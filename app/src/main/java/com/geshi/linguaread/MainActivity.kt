@@ -9,10 +9,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalContext
+import com.geshi.linguaread.data.BookStorage
 import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.ui.LibraryScreen
 import com.geshi.linguaread.ui.ReaderScreen
-import com.geshi.linguaread.ui.sampleBooks
 import com.geshi.linguaread.ui.theme.LinguaReadTheme
 
 class MainActivity : ComponentActivity() {
@@ -29,8 +30,11 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun LinguaReadApp() {
-    // Список книг: сначала демо-книги, а твои настоящие .fb2 будут добавляться сверху
-    var books by remember { mutableStateOf(sampleBooks) }
+    val context = LocalContext.current
+    val storage = remember { BookStorage(context.applicationContext) }
+
+    // При запуске сразу загружаем все сохранённые книги из базы данных SQLite
+    var books by remember { mutableStateOf(storage.getAllBooks()) }
     var selectedBook by remember { mutableStateOf<Book?>(null) }
 
     val currentBook = selectedBook
@@ -38,18 +42,29 @@ fun LinguaReadApp() {
         LibraryScreen(
             books = books,
             onBookClick = { clickedBook ->
-                selectedBook = clickedBook
+                // Подгружаем текст абзацев книги с диска и открываем Читалку
+                val loadedBook = clickedBook.copy(
+                    paragraphs = storage.loadParagraphs(clickedBook.id)
+                )
+                selectedBook = loadedBook
             },
             onBookLoaded = { newBook ->
-                books = listOf(newBook) + books // клаём загруженную книгу в начало списка
-                selectedBook = newBook          // и сразу открываем её в Читалке!
+                // Сохраняем новую книгу в базу и на диск
+                storage.saveBook(newBook)
+                books = storage.getAllBooks()
+                selectedBook = newBook
             }
         )
     } else {
         ReaderScreen(
             book = currentBook,
             onBackClick = {
+                books = storage.getAllBooks() // обновим проценты на карточках!
                 selectedBook = null
+            },
+            onSaveProgress = { currentParagraph ->
+                storage.updateProgress(currentBook.id, currentParagraph)
+                books = storage.getAllBooks()
             }
         )
     }

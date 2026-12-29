@@ -106,7 +106,8 @@ fun parseFb2(inputStream: InputStream): Book {
         title = title,
         author = author,
         language = language,
-        progressPercent = 0,
+        currentParagraph = 0,
+        totalParagraphs = paragraphs.size,
         paragraphs = paragraphs
     )
 }

@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -33,6 +32,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
@@ -51,9 +51,9 @@ import androidx.compose.ui.unit.sp
 import com.geshi.linguaread.data.translateText
 import com.geshi.linguaread.model.Book
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 
-// Теперь выделение может начинаться в одном абзаце, а заканчиваться в другом!
 private data class TextSelection(
     val startParagraph: Int,
     val startOffset: Int,
@@ -61,7 +61,6 @@ private data class TextSelection(
     val endOffset: Int
 )
 
-// Собирает текст фразы сразу через несколько абзацев
 private fun extractMultiParagraphPhrase(
     paragraphs: List<String>,
     sel: TextSelection
@@ -73,7 +72,7 @@ private fun extractMultiParagraphPhrase(
         val slice = when (i) {
             sel.startParagraph -> text.substring(sel.startOffset)
             sel.endParagraph -> text.substring(0, sel.endOffset + 1)
-            else -> text // промежуточные абзацы берём целиком
+            else -> text
         }
         val trimmed = slice.trim()
         if (trimmed.isNotEmpty()) {
@@ -83,7 +82,6 @@ private fun extractMultiParagraphPhrase(
     return parts.joinToString(" ")
 }
 
-// Находит границы слова по координатам внутри одного абзаца
 private fun findWordRange(
     paragraph: String,
     tapOffset: Offset,
@@ -124,17 +122,14 @@ private fun findWordRange(
 @Composable
 fun ReaderScreen(
     book: Book,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    onSaveProgress: (Int) -> Unit // сохраняем текущий абзац в базу данных
 ) {
-    val paragraphs = remember(book) {
+    val paragraphs = remember(book.id) {
         if (book.paragraphs.isNotEmpty()) {
             book.paragraphs
         } else {
-            listOf(
-                "In a hole in the ground there lived a hobbit. " +
-                        "It was a comfortable hole with a round green door and a bright warm kitchen inside.",
-                "Bilbo was very rich and very peculiar, and had been the wonder of the Shire for sixty years."
-            )
+            listOf("Текст книги не найден.")
         }
     }
 
@@ -143,7 +138,6 @@ fun ReaderScreen(
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
 
-    // Храним координаты букв каждого видимого абзаца по его номеру
     val paragraphLayouts = remember { mutableMapOf<Int, TextLayoutResult>() }
 
     var currentSelection by remember { mutableStateOf<TextSelection?>(null) }
@@ -153,10 +147,32 @@ fun ReaderScreen(
 
     val translationCache = remember { mutableStateMapOf<String, String>() }
 
-    // Вспомогательные состояния для автопрокрутки во время выделения
     val isDraggingState = remember { mutableStateOf(false) }
     val dragPosState = remember { mutableStateOf(Offset.Zero) }
     val viewportHeightState = remember { mutableStateOf(0) }
+
+    // 1. При открытии книги прокручиваем на сохранённое место и следим за прогрессом
+    LaunchedEffect(book.id) {
+        if (book.currentParagraph > 0) {
+            // +1 потому что элемент №0 в списке — это имя автора
+            val targetItem = (book.currentParagraph + 1).coerceAtMost(paragraphs.lastIndex + 1)
+            listState.scrollToItem(targetItem)
+        }
+
+        // Автоматически сохраняем номер первого видимого абзаца при прокрутке
+        snapshotFlow { listState.firstVisibleItemIndex }
+            .distinctUntilChanged()
+            .collect { firstVisible ->
+                val totalItems = paragraphs.size + 1
+                val isAtBottom = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == totalItems - 1
+                val currentPara = if (isAtBottom) {
+                    paragraphs.lastIndex
+                } else {
+                    (firstVisible - 1).coerceAtLeast(0)
+                }
+                onSaveProgress(currentPara)
+            }
+    }
 
     fun requestTranslation(textToTranslate: String, titleToShow: String) {
         displayedTitle = titleToShow
@@ -194,17 +210,14 @@ fun ReaderScreen(
         isLoading = false
     }
 
-    // По координате пальца на экране находит нужный абзац и слово под пальцем!
     fun findParagraphAndWord(screenPos: Offset): Pair<Int, IntRange>? {
         val layoutInfo = listState.layoutInfo
-        // Отбираем только видимые абзацы (пропускаем шапку с именем автора)
         val visibleParagraphs = layoutInfo.visibleItemsInfo.mapNotNull { item ->
             val idx = (item.key as? String)?.removePrefix("para_")?.toIntOrNull()
             if (idx != null && idx in paragraphs.indices) item to idx else null
         }
         if (visibleParagraphs.isEmpty()) return null
 
-        // 1. Ищем абзац, в вертикальные границы которого попал палец
         val directMatch = visibleParagraphs.firstOrNull { (item, _) ->
             screenPos.y in item.offset.toFloat()..(item.offset + item.size).toFloat()
         }
@@ -220,7 +233,6 @@ fun ReaderScreen(
             return if (wordRange != null) idx to wordRange else null
         }
 
-        // 2. Если палец попал в промежуток между абзацами — берём ближайший абзац
         val nearest = visibleParagraphs.minBy { (item, _) ->
             val center = item.offset + item.size / 2f
             kotlin.math.abs(screenPos.y - center)
@@ -229,21 +241,20 @@ fun ReaderScreen(
         val layout = paragraphLayouts[idx] ?: return null
 
         val edgePos = if (screenPos.y < item.offset) {
-            Offset(0f, 0f) // начало абзаца
+            Offset(0f, 0f)
         } else {
-            Offset(layout.size.width.toFloat(), layout.size.height.toFloat()) // конец абзаца
+            Offset(layout.size.width.toFloat(), layout.size.height.toFloat())
         }
         val wordRange = findWordRange(paragraphs[idx], edgePos, layout)
         return if (wordRange != null) idx to wordRange else null
     }
 
-    // Обновляет конец выделяемой фразы при движении пальца или автопрокрутке
     fun updateDragEnd(screenPos: Offset) {
         val anchor = currentSelection ?: return
         val hit = findParagraphAndWord(screenPos) ?: return
         val (hitPara, hitRange) = hit
 
-        val normalized = normalizeSelection(
+        currentSelection = normalizeSelection(
             TextSelection(
                 startParagraph = anchor.startParagraph,
                 startOffset = anchor.startOffset,
@@ -251,10 +262,8 @@ fun ReaderScreen(
                 endOffset = hitRange.last
             )
         )
-        currentSelection = normalized
     }
 
-    // Автопрокрутка книги, если во время выделения держать палец у верхнего/нижнего края
     LaunchedEffect(paragraphs) {
         val edgeZonePx = with(density) { 72.dp.toPx() }
         val scrollSpeedPx = 18f
@@ -263,8 +272,8 @@ fun ReaderScreen(
                 val pos = dragPosState.value
                 val height = viewportHeightState.value.toFloat()
                 val delta = when {
-                    pos.y > height - edgeZonePx -> scrollSpeedPx   // палец внизу -> листаем вниз
-                    pos.y < edgeZonePx -> -scrollSpeedPx           // палец вверху -> листаем вверх
+                    pos.y > height - edgeZonePx -> scrollSpeedPx
+                    pos.y < edgeZonePx -> -scrollSpeedPx
                     else -> 0f
                 }
                 if (delta != 0f) {
@@ -272,7 +281,7 @@ fun ReaderScreen(
                     updateDragEnd(pos)
                 }
             }
-            delay(16L) // ~60 раз в секунду
+            delay(16L)
         }
     }
 
@@ -313,7 +322,6 @@ fun ReaderScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .onSizeChanged { viewportHeightState.value = it.height }
-                    // 1. Короткий тычок по любому слову -> переводим одно слово
                     .pointerInput(paragraphs) {
                         detectTapGestures(
                             onTap = { tapPos ->
@@ -338,7 +346,6 @@ fun ReaderScreen(
                             }
                         )
                     }
-                    // 2. Долгое нажатие + ведение пальца через сколько угодно абзацев!
                     .pointerInput(paragraphs) {
                         detectDragGesturesAfterLongPress(
                             onDragStart = { startPos ->
@@ -358,7 +365,7 @@ fun ReaderScreen(
                             },
                             onDrag = { change, _ ->
                                 if (!isDraggingState.value) return@detectDragGesturesAfterLongPress
-                                change.consume() // не даём книге прокручиваться от движения, пока выделяем
+                                change.consume()
                                 dragPosState.value = change.position
                                 updateDragEnd(change.position)
                             },
@@ -397,7 +404,6 @@ fun ReaderScreen(
                 ) { index ->
                     val paragraph = paragraphs[index]
 
-                    // Вычисляем, какая часть этого абзаца должна быть подсвечена
                     var startOff: Int? = null
                     var endOff: Int? = null
                     if (activeSelection != null && index in activeSelection.startParagraph..activeSelection.endParagraph) {
@@ -431,7 +437,6 @@ fun ReaderScreen(
                 }
             }
 
-            // Нижняя карточка с переводом
             if (showTranslationCard) {
                 Card(
                     modifier = Modifier
@@ -496,7 +501,6 @@ fun ReaderScreen(
     }
 }
 
-// Упорядочивает начало и конец выделения (если тянули снизу вверх — меняет их местами)
 private fun normalizeSelection(sel: TextSelection): TextSelection {
     return if (sel.startParagraph < sel.endParagraph ||
         (sel.startParagraph == sel.endParagraph && sel.startOffset <= sel.endOffset)
