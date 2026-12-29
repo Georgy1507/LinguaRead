@@ -29,17 +29,20 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun LinguaReadApp() {
-    // remember { mutableStateOf(...) } — это «память» приложения.
-    // Пока selectedBook == null — показываем Библиотеку.
-    // Как только пользователь нажал на книгу — записываем её сюда, и экран сам переключается на Читалку!
+    // Список книг: сначала демо-книги, а твои настоящие .fb2 будут добавляться сверху
+    var books by remember { mutableStateOf(sampleBooks) }
     var selectedBook by remember { mutableStateOf<Book?>(null) }
 
     val currentBook = selectedBook
     if (currentBook == null) {
         LibraryScreen(
-            books = sampleBooks,
+            books = books,
             onBookClick = { clickedBook ->
                 selectedBook = clickedBook
+            },
+            onBookLoaded = { newBook ->
+                books = listOf(newBook) + books // клаём загруженную книгу в начало списка
+                selectedBook = newBook          // и сразу открываем её в Читалке!
             }
         )
     } else {
