@@ -28,17 +28,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import com.geshi.linguaread.data.importBook
 import com.geshi.linguaread.model.Book
-import com.geshi.linguaread.model.parseFb2
 import com.geshi.linguaread.ui.theme.LinguaReadTheme
-import java.util.zip.ZipInputStream
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
     books: List<Book>,
     onBookClick: (Book) -> Unit,
-    onBookLoaded: (Book) -> Unit
+    onBookLoaded: (Book) -> Unit,
+    onOpenVocabulary: () -> Unit
 ) {
     val context = LocalContext.current
 
@@ -47,39 +47,12 @@ fun LibraryScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             try {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val buffered = stream.buffered()
-                    buffered.mark(2)
-                    val b1 = buffered.read()
-                    val b2 = buffered.read()
-                    buffered.reset()
-
-                    val isZip = (b1 == 0x50 && b2 == 0x4B)
-
-                    val newBook = if (isZip) {
-                        ZipInputStream(buffered).use { zipStream ->
-                            var entry = zipStream.nextEntry
-                            while (
-                                entry != null &&
-                                (entry.isDirectory || !entry.name.endsWith(".fb2", ignoreCase = true))
-                            ) {
-                                entry = zipStream.nextEntry
-                            }
-                            if (entry == null) {
-                                throw IllegalArgumentException("В архиве .zip не найден файл .fb2")
-                            }
-                            parseFb2(zipStream)
-                        }
-                    } else {
-                        parseFb2(buffered)
-                    }
-
-                    onBookLoaded(newBook)
-                }
+                val newBook = importBook(context, uri)
+                onBookLoaded(newBook)
             } catch (e: Exception) {
                 Toast.makeText(
                     context,
-                    "Не удалось открыть книгу. Поддерживаются .fb2 и .fb2.zip",
+                    e.message ?: "Не удалось открыть файл",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -91,15 +64,17 @@ fun LibraryScreen(
             TopAppBar(
                 title = { Text(text = "LinguaRead") },
                 actions = {
+                    TextButton(onClick = onOpenVocabulary) {
+                        Text(text = "Словарь")
+                    }
                     TextButton(onClick = { filePickerLauncher.launch(arrayOf("*/*")) }) {
-                        Text(text = "Открыть книгу")
+                        Text(text = "+ Книга")
                     }
                 }
             )
         }
     ) { innerPadding ->
         if (books.isEmpty()) {
-            // Красивый пустой экран, пока пользователь не добавил ни одной книги
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -114,7 +89,7 @@ fun LibraryScreen(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "Загрузи книгу на иностранном языке в формате .fb2 или .fb2.zip",
+                        text = "Поддерживаются .fb2, .epub, .docx, .txt — как отдельно, так и в .zip",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -151,7 +126,8 @@ fun LibraryScreenPreview() {
         LibraryScreen(
             books = emptyList(),
             onBookClick = {},
-            onBookLoaded = {}
+            onBookLoaded = {},
+            onOpenVocabulary = {}
         )
     }
 }

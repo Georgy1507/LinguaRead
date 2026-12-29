@@ -123,7 +123,9 @@ private fun findWordRange(
 fun ReaderScreen(
     book: Book,
     onBackClick: () -> Unit,
-    onSaveProgress: (Int) -> Unit // сохраняем текущий абзац в базу данных
+    onSaveProgress: (Int) -> Unit,
+    isWordSaved: (String) -> Boolean,
+    onToggleSaveWord: (text: String, translation: String) -> Boolean
 ) {
     val paragraphs = remember(book.id) {
         if (book.paragraphs.isNotEmpty()) {
@@ -144,6 +146,7 @@ fun ReaderScreen(
     var displayedTitle by remember { mutableStateOf("") }
     var translation by remember { mutableStateOf("") }
     var isLoading by remember { mutableStateOf(false) }
+    var isCurrentSaved by remember { mutableStateOf(false) }
 
     val translationCache = remember { mutableStateMapOf<String, String>() }
 
@@ -151,15 +154,12 @@ fun ReaderScreen(
     val dragPosState = remember { mutableStateOf(Offset.Zero) }
     val viewportHeightState = remember { mutableStateOf(0) }
 
-    // 1. При открытии книги прокручиваем на сохранённое место и следим за прогрессом
     LaunchedEffect(book.id) {
         if (book.currentParagraph > 0) {
-            // +1 потому что элемент №0 в списке — это имя автора
             val targetItem = (book.currentParagraph + 1).coerceAtMost(paragraphs.lastIndex + 1)
             listState.scrollToItem(targetItem)
         }
 
-        // Автоматически сохраняем номер первого видимого абзаца при прокрутке
         snapshotFlow { listState.firstVisibleItemIndex }
             .distinctUntilChanged()
             .collect { firstVisible ->
@@ -176,6 +176,8 @@ fun ReaderScreen(
 
     fun requestTranslation(textToTranslate: String, titleToShow: String) {
         displayedTitle = titleToShow
+        isCurrentSaved = isWordSaved(textToTranslate)
+
         val cached = translationCache[textToTranslate]
         if (cached != null) {
             translation = cached
@@ -208,6 +210,7 @@ fun ReaderScreen(
         displayedTitle = ""
         translation = ""
         isLoading = false
+        isCurrentSaved = false
     }
 
     fun findParagraphAndWord(screenPos: Offset): Pair<Int, IntRange>? {
@@ -310,6 +313,7 @@ fun ReaderScreen(
         val currentTitle = displayedTitle
         val showTranslationCard = currentTitle.isNotEmpty() && (isLoading || translation.isNotEmpty())
         val highlightColor = MaterialTheme.colorScheme.primaryContainer
+        val canSaveCurrent = !isLoading && translation.isNotEmpty() && !translation.startsWith("Ошибка:")
 
         Column(
             modifier = Modifier
@@ -483,6 +487,25 @@ fun ReaderScreen(
                                     text = translation,
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+
+                        // Звёздочка: сохранить / убрать из личного словаря
+                        if (canSaveCurrent) {
+                            IconButton(
+                                onClick = {
+                                    isCurrentSaved = onToggleSaveWord(currentTitle, translation)
+                                }
+                            ) {
+                                Text(
+                                    text = if (isCurrentSaved) "★" else "☆",
+                                    style = MaterialTheme.typography.headlineSmall,
+                                    color = if (isCurrentSaved) {
+                                        Color(0xFFFFB300) // золотая звезда
+                                    } else {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    }
                                 )
                             }
                         }
