@@ -1,35 +1,42 @@
 package com.geshi.linguaread.model
 
+class BookImage(
+    val fileName: String,
+    val bytes: ByteArray
+)
+
 data class Book(
-    val id: String,
+    val id: Long = 0L,
     val title: String,
     val author: String,
-    val language: String,
-    val currentParagraph: Int = 0,      // на каком абзаце остановился читатель
-    val totalParagraphs: Int = 0,       // всего абзацев в книге
-    val paragraphs: List<String> = emptyList()
+    val language: String = "en",
+    val currentParagraph: Int = 0,
+    val totalParagraphs: Int = 0,
+    val paragraphs: List<String> = emptyList(),
+    val chapters: List<Chapter> = emptyList(),
+    val images: List<BookImage> = emptyList()
 ) {
-    // Вычисляем настоящий процент прочтения (0..100)
     val progressPercent: Int
-        get() = if (totalParagraphs > 0) {
-            ((currentParagraph * 100) / totalParagraphs).coerceIn(0, 100)
-        } else {
+        get() = if (totalParagraphs <= 0) {
             0
+        } else {
+            ((currentParagraph.toFloat() / totalParagraphs.toFloat()) * 100f)
+                .toInt()
+                .coerceIn(0, 100)
         }
 
-    // Вспомогательный конструктор, чтобы превью в BookCard.kt продолжало работать
     constructor(
-        id: String,
+        id: Long = 0L,
         title: String,
         author: String,
-        language: String,
+        language: String = "en",
         progressPercent: Int
     ) : this(
         id = id,
         title = title,
         author = author,
         language = language,
-        currentParagraph = progressPercent,
-        totalParagraphs = 100
+        currentParagraph = 0,
+        totalParagraphs = progressPercent
     )
 }

@@ -4,100 +4,182 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.util.Log
 import com.geshi.linguaread.model.Book
+import com.geshi.linguaread.model.BookImage
+import com.geshi.linguaread.model.Chapter
 import com.geshi.linguaread.model.SavedWord
 import java.io.File
 
-// Подняли версию базы с 1 до 2 — добавится таблица saved_words без потери старых книг!
+private const val TAG = "BookStorage"
+private const val DB_NAME = "linguaread.db"
+private const val DB_VERSION = 3
+
+private val BOOKS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS books (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL,
+        author TEXT NOT NULL,
+        language TEXT NOT NULL,
+        current_paragraph INTEGER NOT NULL DEFAULT 0,
+        total_paragraphs INTEGER NOT NULL DEFAULT 0
+    )
+""".trimIndent()
+
+private val WORDS_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS saved_words (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        text TEXT NOT NULL UNIQUE,
+        translation TEXT NOT NULL,
+        book_title TEXT NOT NULL
+    )
+""".trimIndent()
+
 class BookStorage(private val context: Context) :
-    SQLiteOpenHelper(context, "linguaread.db", null, 2) {
+    SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
-    private val booksDir = File(context.filesDir, "books").apply { mkdirs() }
-
-    // Для новых установок сразу создаём обе таблицы
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE books (
-                id TEXT PRIMARY KEY,
-                title TEXT NOT NULL,
-                author TEXT NOT NULL,
-                language TEXT NOT NULL,
-                current_paragraph INTEGER NOT NULL DEFAULT 0,
-                total_paragraphs INTEGER NOT NULL DEFAULT 0
-            )
-            """.trimIndent()
-        )
-        createSavedWordsTable(db)
+        db.execSQL(BOOKS_TABLE_SQL)
+        db.execSQL(WORDS_TABLE_SQL)
     }
 
-    // Для уже установленного приложения: при обновлении с версии 1 на 2 создаём таблицу словаря
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
-            createSavedWordsTable(db)
+            db.execSQL(WORDS_TABLE_SQL)
+        }
+        if (oldVersion < 3) {
+            repairBooksTableIfBroken(db)
         }
     }
 
-    private fun createSavedWordsTable(db: SQLiteDatabase) {
-        db.execSQL(
-            """
-            CREATE TABLE IF NOT EXISTS saved_words (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                text TEXT NOT NULL,
-                translation TEXT NOT NULL,
-                book_title TEXT NOT NULL,
-                UNIQUE(text, book_title)
-            )
-            """.trimIndent()
+    /**
+     * Чинит таблицу books, у которой колонка id перестала быть настоящим PRIMARY KEY.
+     * Из-за такой таблицы все книги читались с id = 0, а LazyColumn падал
+     * с "Key "0" was already used".
+     */
+    private fun repairBooksTableIfBroken(db: SQLiteDatabase) {
+        val brokenRows = try {
+            db.rawQuery("SELECT COUNT(*) FROM books WHERE id IS NULL OR id = 0", null).use { c ->
+                if (c.moveToFirst()) c.getInt(0) else 0
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось проверить таблицу books", e)
+            0
+        }
+
+        val hasPrimaryKey = try {
+            db.rawQuery("PRAGMA table_info(books)", null).use { c ->
+                val nameIdx = c.getColumnIndexOrThrow("name")
+                val pkIdx = c.getColumnIndexOrThrow("pk")
+                var found = false
+                while (c.moveToNext()) {
+                    if (c.getString(nameIdx).equals("id", ignoreCase = true) && c.getInt(pkIdx) > 0) {
+                        found = true
+                    }
+                }
+                found
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось прочитать схему books", e)
+            false
+        }
+
+        if (brokenRows == 0 && hasPrimaryKey) return
+
+        Log.w(
+            TAG,
+            "Таблица books повреждена (строк с id = 0/NULL: $brokenRows, id PRIMARY KEY: $hasPrimaryKey). Пересоздаю."
         )
+
+        db.beginTransaction()
+        try {
+            db.execSQL("DROP TABLE IF EXISTS books_broken")
+            db.execSQL("ALTER TABLE books RENAME TO books_broken")
+            db.execSQL(BOOKS_TABLE_SQL)
+
+            // Переносим только строки с настоящим id.
+            // Строки с id = 0 бессмысленны: их файлы (0.txt, 0_images) были общими для всех книг.
+            db.execSQL(
+                """
+                INSERT INTO books (title, author, language, current_paragraph, total_paragraphs)
+                SELECT title, author, language, current_paragraph, total_paragraphs
+                FROM books_broken
+                WHERE id IS NOT NULL AND id > 0
+                """.trimIndent()
+            )
+            db.execSQL("DROP TABLE books_broken")
+            db.setTransactionSuccessful()
+        } catch (e: Exception) {
+            Log.e(TAG, "Не удалось пересобрать таблицу books", e)
+        } finally {
+            db.endTransaction()
+        }
+
+        // Файлы, привязанные к id = 0, больше никому не нужны
+        try {
+            File(context.filesDir, "books").listFiles()?.forEach { file ->
+                if (file.name == "0.txt" || file.name == "0_toc.txt" || file.name == "0_images") {
+                    file.deleteRecursively()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось удалить старые файлы книги 0", e)
+        }
     }
 
-    // --- КНИГИ ---
-
-    fun saveBook(book: Book) {
-        val safeText = book.paragraphs.joinToString("\n") {
-            it.replace("\n", " ").replace("\r", " ")
-        }
-        File(booksDir, "${book.id}.txt").writeText(safeText)
-
+    fun saveBook(book: Book): Long {
         val values = ContentValues().apply {
-            put("id", book.id)
             put("title", book.title)
             put("author", book.author)
             put("language", book.language)
             put("current_paragraph", book.currentParagraph)
-            put("total_paragraphs", book.totalParagraphs)
+            put("total_paragraphs", book.paragraphs.size)
         }
-        writableDatabase.insertWithOnConflict(
-            "books",
-            null,
-            values,
-            SQLiteDatabase.CONFLICT_REPLACE
-        )
+
+        val id = writableDatabase.insert("books", null, values)
+        if (id <= 0L) {
+            Log.e(TAG, "Не удалось сохранить книгу «${book.title}» (insert вернул $id)")
+            return -1L
+        }
+
+        saveParagraphs(id, book.paragraphs)
+        saveChapters(id, book.chapters)
+        saveBookImages(id, book.images)
+        Log.d(TAG, "Книга «${book.title}» сохранена с id = $id")
+        return id
     }
 
     fun getAllBooks(): List<Book> {
         val result = mutableListOf<Book>()
         val cursor = readableDatabase.query(
-            "books", null, null, null, null, null, "rowid DESC"
+            "books",
+            null,
+            null, null, null, null,
+            "id DESC"
         )
-        cursor.use {
-            val idIdx = it.getColumnIndexOrThrow("id")
-            val titleIdx = it.getColumnIndexOrThrow("title")
-            val authorIdx = it.getColumnIndexOrThrow("author")
-            val langIdx = it.getColumnIndexOrThrow("language")
-            val curParaIdx = it.getColumnIndexOrThrow("current_paragraph")
-            val totalParaIdx = it.getColumnIndexOrThrow("total_paragraphs")
 
-            while (it.moveToNext()) {
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val id = c.getLong(c.getColumnIndexOrThrow("id"))
+                val title = c.getString(c.getColumnIndexOrThrow("title"))
+                val author = c.getString(c.getColumnIndexOrThrow("author"))
+                val language = c.getString(c.getColumnIndexOrThrow("language"))
+                val current = c.getInt(c.getColumnIndexOrThrow("current_paragraph"))
+                val total = c.getInt(c.getColumnIndexOrThrow("total_paragraphs"))
+
+                if (id <= 0L) {
+                    // Такого быть не должно: значит схема таблицы books сломана
+                    Log.w(TAG, "В books найдена строка с id = $id (title = $title)")
+                }
+
                 result.add(
                     Book(
-                        id = it.getString(idIdx),
-                        title = it.getString(titleIdx),
-                        author = it.getString(authorIdx),
-                        language = it.getString(langIdx),
-                        currentParagraph = it.getInt(curParaIdx),
-                        totalParagraphs = it.getInt(totalParaIdx)
+                        id = id,
+                        title = title,
+                        author = author,
+                        language = language,
+                        currentParagraph = current,
+                        totalParagraphs = total
                     )
                 )
             }
@@ -105,27 +187,68 @@ class BookStorage(private val context: Context) :
         return result
     }
 
-    fun loadParagraphs(bookId: String): List<String> {
-        val file = File(booksDir, "$bookId.txt")
-        return if (file.exists()) file.readLines() else emptyList()
+    fun loadParagraphs(bookId: Long): List<String> {
+        if (bookId <= 0L) return emptyList()
+        val file = getBookTextFile(bookId)
+        if (!file.exists()) return emptyList()
+        return try {
+            file.readLines(Charsets.UTF_8)
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
-    fun updateProgress(bookId: String, currentParagraph: Int) {
+    fun loadChapters(bookId: Long): List<Chapter> {
+        if (bookId <= 0L) return emptyList()
+
+        val tocFile = getBookTocFile(bookId)
+        if (tocFile.exists()) {
+            val saved = try {
+                tocFile.readLines(Charsets.UTF_8).mapNotNull { line ->
+                    val sep = line.indexOf('|')
+                    if (sep <= 0) return@mapNotNull null
+                    val index = line.substring(0, sep).toIntOrNull() ?: return@mapNotNull null
+                    val title = line.substring(sep + 1).trim()
+                    if (title.isEmpty()) null else Chapter(title, index)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (saved.isNotEmpty()) return saved
+        }
+
+        // Запасной автопоиск глав для книг, добавленных до Шага 9
+        val paragraphs = loadParagraphs(bookId)
+        val headingRegex = Regex(
+            "^(chapter|глава|part|часть|prologue|эпилог|epilogue|пролог)\\b.*",
+            RegexOption.IGNORE_CASE
+        )
+        val detected = mutableListOf<Chapter>()
+        paragraphs.forEachIndexed { index, text ->
+            if (text.length in 3..80 && headingRegex.containsMatchIn(text.trim())) {
+                detected.add(Chapter(title = text.trim(), paragraphIndex = index))
+            }
+        }
+        return detected
+    }
+
+    fun updateProgress(bookId: Long, currentParagraph: Int) {
+        if (bookId <= 0L) return
         val values = ContentValues().apply {
             put("current_paragraph", currentParagraph)
         }
-        writableDatabase.update("books", values, "id = ?", arrayOf(bookId))
+        writableDatabase.update("books", values, "id = ?", arrayOf(bookId.toString()))
     }
 
-    // --- СЛОВАРЬ ---
+    // --- ЛИЧНЫЙ СЛОВАРЬ ---
 
-    fun saveWord(text: String, translation: String, bookTitle: String) {
+    fun saveWord(text: String, translation: String, bookTitle: String): Long {
         val values = ContentValues().apply {
-            put("text", text)
-            put("translation", translation)
+            put("text", text.trim().lowercase())
+            put("translation", translation.trim())
             put("book_title", bookTitle)
         }
-        writableDatabase.insertWithOnConflict(
+        return writableDatabase.insertWithOnConflict(
             "saved_words",
             null,
             values,
@@ -137,18 +260,17 @@ class BookStorage(private val context: Context) :
         writableDatabase.delete("saved_words", "id = ?", arrayOf(id.toString()))
     }
 
-    fun deleteWordByText(text: String, bookTitle: String) {
-        writableDatabase.delete(
-            "saved_words",
-            "text = ? AND book_title = ?",
-            arrayOf(text, bookTitle)
-        )
+    fun deleteWordByText(text: String) {
+        writableDatabase.delete("saved_words", "text = ?", arrayOf(text.trim().lowercase()))
     }
 
-    fun isWordSaved(text: String, bookTitle: String): Boolean {
-        val cursor = readableDatabase.rawQuery(
-            "SELECT 1 FROM saved_words WHERE text = ? AND book_title = ? LIMIT 1",
-            arrayOf(text, bookTitle)
+    fun isWordSaved(text: String): Boolean {
+        val cursor = readableDatabase.query(
+            "saved_words",
+            arrayOf("id"),
+            "text = ?",
+            arrayOf(text.trim().lowercase()),
+            null, null, null, "1"
         )
         return cursor.use { it.moveToFirst() }
     }
@@ -156,25 +278,84 @@ class BookStorage(private val context: Context) :
     fun getAllSavedWords(): List<SavedWord> {
         val result = mutableListOf<SavedWord>()
         val cursor = readableDatabase.query(
-            "saved_words", null, null, null, null, null, "id DESC"
+            "saved_words",
+            null,
+            null, null, null, null,
+            "id DESC"
         )
-        cursor.use {
-            val idIdx = it.getColumnIndexOrThrow("id")
-            val textIdx = it.getColumnIndexOrThrow("text")
-            val transIdx = it.getColumnIndexOrThrow("translation")
-            val bookIdx = it.getColumnIndexOrThrow("book_title")
-
-            while (it.moveToNext()) {
+        cursor.use { c ->
+            while (c.moveToNext()) {
                 result.add(
                     SavedWord(
-                        id = it.getLong(idIdx),
-                        text = it.getString(textIdx),
-                        translation = it.getString(transIdx),
-                        bookTitle = it.getString(bookIdx)
+                        id = c.getLong(c.getColumnIndexOrThrow("id")),
+                        text = c.getString(c.getColumnIndexOrThrow("text")),
+                        translation = c.getString(c.getColumnIndexOrThrow("translation")),
+                        bookTitle = c.getString(c.getColumnIndexOrThrow("book_title"))
                     )
                 )
             }
         }
         return result
+    }
+
+    // --- ФАЙЛЫ НА ДИСКЕ (ТЕКСТ, ОГЛАВЛЕНИЕ, КАРТИНКИ) ---
+
+    fun getBookImagesDir(bookId: Long): File {
+        return File(File(context.filesDir, "books"), "${bookId}_images")
+    }
+
+    private fun getBookTextFile(bookId: Long): File {
+        val dir = File(context.filesDir, "books")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "$bookId.txt")
+    }
+
+    private fun getBookTocFile(bookId: Long): File {
+        val dir = File(context.filesDir, "books")
+        if (!dir.exists()) dir.mkdirs()
+        return File(dir, "${bookId}_toc.txt")
+    }
+
+    private fun saveParagraphs(bookId: Long, paragraphs: List<String>) {
+        val file = getBookTextFile(bookId)
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            for (p in paragraphs) {
+                writer.write(p.replace("\n", " "))
+                writer.newLine()
+            }
+        }
+    }
+
+    private fun saveChapters(bookId: Long, chapters: List<Chapter>) {
+        val file = getBookTocFile(bookId)
+        file.bufferedWriter(Charsets.UTF_8).use { writer ->
+            for (ch in chapters) {
+                val cleanTitle = ch.title.replace("\n", " ").trim()
+                if (cleanTitle.isNotEmpty()) {
+                    writer.write("${ch.paragraphIndex}|$cleanTitle")
+                    writer.newLine()
+                }
+            }
+        }
+    }
+
+    private fun saveBookImages(bookId: Long, images: List<BookImage>) {
+        val imagesDir = getBookImagesDir(bookId)
+        if (images.isEmpty()) {
+            if (imagesDir.exists()) {
+                imagesDir.deleteRecursively()
+            }
+            return
+        }
+        if (!imagesDir.exists()) {
+            imagesDir.mkdirs()
+        }
+        for (img in images) {
+            try {
+                File(imagesDir, img.fileName).writeBytes(img.bytes)
+            } catch (e: Exception) {
+                Log.w(TAG, "Не удалось записать картинку ${img.fileName}", e)
+            }
+        }
     }
 }

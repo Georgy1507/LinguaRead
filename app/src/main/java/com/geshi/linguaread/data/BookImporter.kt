@@ -3,466 +3,684 @@ package com.geshi.linguaread.data
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
-import android.text.Html
+import android.util.Base64
 import android.util.Xml
 import com.geshi.linguaread.model.Book
-import com.geshi.linguaread.model.parseFb2
+import com.geshi.linguaread.model.BookImage
+import com.geshi.linguaread.model.Chapter
+import com.geshi.linguaread.model.Fb2Parser
 import org.xmlpull.v1.XmlPullParser
 import java.io.File
 import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.io.IOException
-import java.io.InputStream
 import java.net.URLDecoder
-import java.util.UUID
 import java.util.zip.ZipFile
 
-// Главная точка входа: копирует выбранный файл во временный кэш и определяет формат
+private data class EpubManifestItem(
+    val href: String,
+    val mediaType: String,
+    val properties: String
+)
+
 fun importBook(context: Context, uri: Uri): Book {
-    val displayName = getDisplayName(context, uri)
-    val tempFile = File(context.cacheDir, "import_${UUID.randomUUID()}.tmp")
+    val originalFileName = resolveDisplayName(context, uri)
+    val tempFile = File(context.cacheDir, "import_${System.currentTimeMillis()}")
 
     try {
-        val rawStream = context.contentResolver.openInputStream(uri)
-            ?: throw IOException("Не удалось открыть файл")
-        rawStream.use { input ->
-            FileOutputStream(tempFile).use { output ->
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            tempFile.outputStream().use { output ->
                 input.copyTo(output)
             }
+        } ?: throw IllegalStateException("Не удалось открыть файл")
+
+        val isZip = isZipFile(tempFile)
+        val lowerName = originalFileName.lowercase()
+
+        if (isZip) {
+            ZipFile(tempFile).use { zip ->
+                val entryNames = zip.entries().asSequence().map { it.name }.toList()
+                val lowerEntries = entryNames.map { it.lowercase() }
+
+                // 1. Сначала проверяем сигнатуры EPUB и DOCX (защита от Calibre bookmarks и т.п.)
+                val isEpub = lowerEntries.any { it == "meta-inf/container.xml" }
+                if (isEpub || lowerName.endsWith(".epub") || lowerName.endsWith(".epub.zip")) {
+                    return parseEpub(zip, originalFileName)
+                }
+
+                val isDocx = lowerEntries.any { it == "word/document.xml" }
+                if (isDocx || lowerName.endsWith(".docx") || lowerName.endsWith(".docx.zip")) {
+                    return parseDocx(zip, originalFileName)
+                }
+
+                if (lowerName.endsWith(".doc")) {
+                    throw IllegalStateException(
+                        "Старый формат .doc (Word 97–2003) не поддерживается. Пересохрани файл в .docx."
+                    )
+                }
+
+                // 2. Ищем книгу внутри обычного ZIP (fb2, epub, docx, txt)
+                val candidates = entryNames.filter { name ->
+                    !name.endsWith("/") &&
+                            !name.startsWith("__MACOSX/") &&
+                            !name.startsWith("META-INF/", ignoreCase = true) &&
+                            !name.substringAfterLast('/').lowercase().startsWith("calibre_bookmarks")
+                }
+
+                val innerBookEntry = candidates.firstOrNull { name ->
+                    val low = name.lowercase()
+                    low.endsWith(".fb2") || low.endsWith(".epub") ||
+                            low.endsWith(".docx") || low.endsWith(".txt")
+                } ?: candidates.singleOrNull()
+                ?: throw IllegalStateException("В ZIP-архиве не найден файл книги (.fb2, .epub, .docx, .txt)")
+
+                val innerFile = File(context.cacheDir, "inner_${System.currentTimeMillis()}")
+                try {
+                    val entry = zip.getEntry(innerBookEntry)
+                        ?: throw IllegalStateException("Файл внутри архива не найден")
+                    zip.getInputStream(entry).use { input ->
+                        innerFile.outputStream().use { output ->
+                            input.copyTo(output)
+                        }
+                    }
+
+                    val innerName = innerBookEntry.substringAfterLast('/')
+                    val innerLower = innerName.lowercase()
+
+                    return when {
+                        innerLower.endsWith(".fb2") || looksLikeFb2(innerFile) -> {
+                            val parsed = FileInputStream(innerFile).use { Fb2Parser.parseFb2(it) }
+                            parsed.copy(title = fallbackTitle(parsed.title, innerName))
+                        }
+                        innerLower.endsWith(".epub") -> {
+                            ZipFile(innerFile).use { innerZip ->
+                                parseEpub(innerZip, innerName)
+                            }
+                        }
+                        innerLower.endsWith(".docx") -> {
+                            ZipFile(innerFile).use { innerZip ->
+                                parseDocx(innerZip, innerName)
+                            }
+                        }
+                        innerLower.endsWith(".doc") -> {
+                            throw IllegalStateException(
+                                "Старый формат .doc не поддерживается. Пересохрани файл в .docx."
+                            )
+                        }
+                        else -> {
+                            parseTxt(innerFile, innerName)
+                        }
+                    }
+                } finally {
+                    innerFile.delete()
+                }
+            }
         }
-        return importBookFromFile(context, tempFile, displayName)
+
+        // Не ZIP — обычный файл
+        return when {
+            lowerName.endsWith(".fb2") || looksLikeFb2(tempFile) -> {
+                val parsed = FileInputStream(tempFile).use { Fb2Parser.parseFb2(it) }
+                parsed.copy(title = fallbackTitle(parsed.title, originalFileName))
+            }
+            lowerName.endsWith(".txt") -> {
+                parseTxt(tempFile, originalFileName)
+            }
+            lowerName.endsWith(".doc") -> {
+                throw IllegalStateException(
+                    "Старый формат .doc (Word 97–2003) не поддерживается. Пересохрани файл в .docx."
+                )
+            }
+            else -> {
+                // Пробуем как текст
+                parseTxt(tempFile, originalFileName)
+            }
+        }
     } finally {
         tempFile.delete()
     }
 }
 
-private fun importBookFromFile(
-    context: Context,
-    file: File,
-    displayName: String?
-): Book {
-    // Смотрим первые 2 байта: любой ZIP (а также .epub и .docx!) начинается с 'P' (0x50) и 'K' (0x4B)
-    val header = ByteArray(2)
-    val bytesRead = FileInputStream(file).use { it.read(header) }
-    val isZip = bytesRead == 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+// ==================== EPUB ====================
 
-    if (!isZip) {
-        val lowerName = displayName?.lowercase().orEmpty()
-        return when {
-            lowerName.endsWith(".doc") -> {
-                throw IllegalArgumentException("Старый формат .doc не поддерживается. Пересохрани его в .docx")
+private fun parseEpub(zip: ZipFile, fileName: String): Book {
+    val containerEntry = zip.getEntry("META-INF/container.xml")
+        ?: throw IllegalStateException("Некорректный EPUB: отсутствует META-INF/container.xml")
+
+    val opfPath = zip.getInputStream(containerEntry).use { stream ->
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(stream, null)
+        var path: String? = null
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            if (event == XmlPullParser.START_TAG && parser.name == "rootfile") {
+                path = getXmlAttr(parser, "full-path")
+                if (!path.isNullOrBlank()) break
             }
-            lowerName.endsWith(".txt") -> {
-                FileInputStream(file).use { parseTxt(it, displayName) }
+            event = parser.next()
+        }
+        path
+    } ?: throw IllegalStateException("Некорректный EPUB: не найден путь к OPF")
+
+    val opfEntry = findZipEntry(zip, opfPath)
+        ?: throw IllegalStateException("Некорректный EPUB: файл $opfPath не найден")
+    val opfDir = opfPath.substringBeforeLast('/', "")
+
+    var title = ""
+    val authors = mutableListOf<String>()
+    var language = "en"
+    var coverMetaId: String? = null
+
+    val manifestById = linkedMapOf<String, EpubManifestItem>()
+    val spineIds = mutableListOf<String>()
+
+    zip.getInputStream(opfEntry).use { stream ->
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(stream, null)
+
+        var inMetadata = false
+        var currentTag = ""
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    val tag = parser.name ?: ""
+                    currentTag = tag
+                    when {
+                        tag == "metadata" -> inMetadata = true
+                        tag == "meta" && inMetadata -> {
+                            if (getXmlAttr(parser, "name")?.equals("cover", ignoreCase = true) == true) {
+                                coverMetaId = getXmlAttr(parser, "content")
+                            }
+                        }
+                        tag == "item" -> {
+                            val id = getXmlAttr(parser, "id") ?: ""
+                            val href = getXmlAttr(parser, "href") ?: ""
+                            val mediaType = getXmlAttr(parser, "media-type") ?: ""
+                            val properties = getXmlAttr(parser, "properties") ?: ""
+                            if (id.isNotEmpty() && href.isNotEmpty()) {
+                                manifestById[id] = EpubManifestItem(href, mediaType, properties)
+                            }
+                        }
+                        tag == "itemref" -> {
+                            val idref = getXmlAttr(parser, "idref")
+                            if (!idref.isNullOrBlank()) spineIds.add(idref)
+                        }
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    val text = parser.text ?: ""
+                    if (inMetadata) {
+                        when {
+                            currentTag == "title" -> title += text
+                            currentTag == "creator" -> authors.add(text)
+                            currentTag == "language" -> {
+                                val clean = text.trim().lowercase()
+                                if (clean.length >= 2) language = clean.take(2)
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    if (parser.name == "metadata") inMetadata = false
+                    currentTag = ""
+                }
             }
-            else -> {
-                FileInputStream(file).use { parseFb2(it) }
+            event = parser.next()
+        }
+    }
+
+    // Ищем обложку (из <meta name="cover"> или properties="cover-image")
+    val coverItem = (coverMetaId?.let { manifestById[it] })
+        ?: manifestById.values.firstOrNull { it.properties.contains("cover-image", ignoreCase = true) }
+
+    var coverImage: BookImage? = null
+    var coverZipPath: String? = null
+    if (coverItem != null && !coverItem.mediaType.contains("svg", ignoreCase = true) &&
+        !coverItem.href.endsWith(".svg", ignoreCase = true)
+    ) {
+        val resolvedCover = resolveZipPath(opfDir, coverItem.href)
+        val entry = findZipEntry(zip, resolvedCover)
+        if (entry != null) {
+            val bytes = zip.getInputStream(entry).use { it.readBytes() }
+            if (bytes.isNotEmpty()) {
+                val ext = extensionFromMimeOrPath(coverItem.mediaType, entry.name)
+                val coverFileName = "cover.$ext"
+                coverImage = BookImage(coverFileName, bytes)
+                coverZipPath = entry.name
             }
         }
     }
 
-    ZipFile(file).use { zip ->
-        // 1. СНАЧАЛА проверяем, не является ли сам файл книгой .epub или .docx
-        // (это важно делать ДО поиска .txt, иначе служебный calibre_bookmarks.txt внутри .epub ломает открытие!)
-        val lowerName = displayName?.lowercase().orEmpty()
+    // Если spine пустой — собираем все HTML-файлы из manifest
+    val chapterPaths = if (spineIds.isNotEmpty()) {
+        spineIds.mapNotNull { id ->
+            manifestById[id]?.let { resolveZipPath(opfDir, it.href) }
+        }
+    } else {
+        zip.entries().asSequence()
+            .map { it.name }
+            .filter { it.endsWith(".xhtml", true) || it.endsWith(".html", true) || it.endsWith(".htm", true) }
+            .sorted()
+            .toList()
+    }
 
-        if (hasEntryIgnoreCase(zip, "META-INF/container.xml") || lowerName.endsWith(".epub")) {
-            return parseEpub(file)
+    val paragraphs = mutableListOf<String>()
+    val chapters = mutableListOf<Chapter>()
+    val imagesMap = linkedMapOf<String, ByteArray>()
+    var imageCounter = 1
+    var coverAlreadyRendered = false
+
+    val dataUriRegex = Regex("^data:(image/[a-zA-Z0-9.+-]+);base64,(.+)$", RegexOption.IGNORE_CASE)
+
+    for ((index, chPath) in chapterPaths.withIndex()) {
+        val entry = findZipEntry(zip, chPath) ?: continue
+        val html = zip.getInputStream(entry).use { stream ->
+            stream.bufferedReader(Charsets.UTF_8).readText()
         }
 
-        if (hasEntryIgnoreCase(zip, "word/document.xml") || lowerName.endsWith(".docx")) {
-            return parseDocx(file, displayName)
-        }
-
-        // 2. Иначе это обычный .zip архив с книгой внутри.
-        // Отфильтровываем папки и служебные файлы (META-INF, закладки Calibre, скрытые файлы macOS/Windows)
-        val bookEntries = zip.entries().toList().filter { entry ->
-            val name = entry.name
-            val lowerEntry = name.lowercase()
-            !entry.isDirectory &&
-                    !lowerEntry.startsWith("meta-inf/") &&
-                    !lowerEntry.contains("calibre_bookmarks") &&
-                    !lowerEntry.endsWith(".ds_store") &&
-                    !lowerEntry.endsWith("thumbs.db")
-        }
-
-        val epubEntry = bookEntries.firstOrNull { it.name.trim().endsWith(".epub", ignoreCase = true) }
-        if (epubEntry != null) {
-            val inner = File(context.cacheDir, "inner_${UUID.randomUUID()}.epub")
-            try {
-                zip.getInputStream(epubEntry).use { copyToFile(it, inner) }
-                return parseEpub(inner)
-            } finally {
-                inner.delete()
+        val chapterTitle = extractHtmlChapterTitle(html)
+        if (!chapterTitle.isNullOrBlank()) {
+            chapters.add(Chapter(title = chapterTitle, paragraphIndex = paragraphs.size))
+        } else if (chapterPaths.size > 1) {
+            val cleanFallback = chPath.substringAfterLast('/').substringBeforeLast('.')
+            if (cleanFallback.isNotBlank() && !cleanFallback.equals("cover", ignoreCase = true)) {
+                chapters.add(Chapter(title = "Глава ${index + 1}", paragraphIndex = paragraphs.size))
             }
         }
 
-        val docxEntry = bookEntries.firstOrNull { it.name.trim().endsWith(".docx", ignoreCase = true) }
-        if (docxEntry != null) {
-            val inner = File(context.cacheDir, "inner_${UUID.randomUUID()}.docx")
-            try {
-                zip.getInputStream(docxEntry).use { copyToFile(it, inner) }
-                return parseDocx(inner, docxEntry.name.substringAfterLast('/'))
-            } finally {
-                inner.delete()
+        val chapterDir = entry.name.substringBeforeLast('/', "")
+        val blocks = extractHtmlBlocks(html)
+
+        for (block in blocks) {
+            if (block.startsWith("[[IMG_SRC:") && block.endsWith("]]")) {
+                val rawSrc = block.removePrefix("[[IMG_SRC:").removeSuffix("]]").trim()
+                if (rawSrc.isEmpty()) continue
+
+                val dataMatch = dataUriRegex.matchEntire(rawSrc)
+                if (dataMatch != null) {
+                    val mime = dataMatch.groupValues[1]
+                    if (mime.contains("svg", ignoreCase = true)) continue
+                    val ext = extensionFromMimeOrPath(mime, "")
+                    try {
+                        val bytes = Base64.decode(dataMatch.groupValues[2], Base64.DEFAULT)
+                        if (bytes.isNotEmpty()) {
+                            val fileNameImg = "img_${imageCounter++}.$ext"
+                            imagesMap[fileNameImg] = bytes
+                            paragraphs.add("[[IMG:$fileNameImg]]")
+                        }
+                    } catch (_: Exception) {
+                    }
+                    continue
+                }
+
+                val resolvedImgPath = resolveZipPath(chapterDir, rawSrc)
+                val imgEntry = findZipEntry(zip, resolvedImgPath) ?: continue
+                if (imgEntry.name.endsWith(".svg", ignoreCase = true)) continue
+
+                val bytes = zip.getInputStream(imgEntry).use { it.readBytes() }
+                if (bytes.isEmpty()) continue
+
+                val ext = extensionFromMimeOrPath("", imgEntry.name)
+                val fileNameImg = "img_${imageCounter++}.$ext"
+                imagesMap[fileNameImg] = bytes
+                paragraphs.add("[[IMG:$fileNameImg]]")
+
+                if (coverZipPath != null && imgEntry.name.equals(coverZipPath, ignoreCase = true)) {
+                    coverAlreadyRendered = true
+                }
+            } else {
+                paragraphs.add(block)
             }
         }
-
-        val fb2Entry = bookEntries.firstOrNull { it.name.trim().endsWith(".fb2", ignoreCase = true) }
-        if (fb2Entry != null) {
-            return zip.getInputStream(fb2Entry).use { parseFb2(it) }
-        }
-
-        val txtEntry = bookEntries.firstOrNull { it.name.trim().endsWith(".txt", ignoreCase = true) }
-        if (txtEntry != null) {
-            return zip.getInputStream(txtEntry).use {
-                parseTxt(it, txtEntry.name.substringAfterLast('/'))
-            }
-        }
-
-        val docEntry = bookEntries.firstOrNull { it.name.trim().endsWith(".doc", ignoreCase = true) }
-        if (docEntry != null) {
-            throw IllegalArgumentException("Старый формат .doc не поддерживается. Пересохрани его в .docx")
-        }
-
-        // 3. Запасной вариант: если внутри .zip лежит 1 файл вообще без расширения (например, упакованный .epub)
-        if (bookEntries.size == 1) {
-            val singleEntry = bookEntries.first()
-            val inner = File(context.cacheDir, "inner_${UUID.randomUUID()}.tmp")
-            try {
-                zip.getInputStream(singleEntry).use { copyToFile(it, inner) }
-                return importBookFromFile(context, inner, singleEntry.name.substringAfterLast('/'))
-            } finally {
-                inner.delete()
-            }
-        }
-
-        throw IllegalArgumentException("Неподдерживаемый формат файла")
     }
-}
 
-private fun hasEntryIgnoreCase(zip: ZipFile, targetPath: String): Boolean {
-    if (zip.getEntry(targetPath) != null) return true
-    return zip.entries().toList().any { it.name.equals(targetPath, ignoreCase = true) }
-}
-
-private fun getDisplayName(context: Context, uri: Uri): String? {
-    return context.contentResolver.query(
-        uri,
-        arrayOf(OpenableColumns.DISPLAY_NAME),
-        null,
-        null,
-        null
-    )?.use { cursor ->
-        if (cursor.moveToFirst()) cursor.getString(0) else null
+    // Если обложка была в манифесте, но не встретилась в главах — ставим её первой
+    if (coverImage != null && !coverAlreadyRendered) {
+        imagesMap[coverImage.fileName] = coverImage.bytes
+        paragraphs.add(0, "[[IMG:${coverImage.fileName}]]")
+        for (i in chapters.indices) {
+            chapters[i] = chapters[i].copy(paragraphIndex = chapters[i].paragraphIndex + 1)
+        }
     }
-}
 
-private fun copyToFile(input: InputStream, target: File) {
-    FileOutputStream(target).use { output ->
-        input.copyTo(output)
-    }
-}
+    val cleanTitle = title.trim().ifBlank { fallbackTitle("", fileName) }
+    val cleanAuthor = authors.map { it.trim() }.filter { it.isNotEmpty() }
+        .joinToString(", ")
+        .ifBlank { "Неизвестный автор" }
 
-// --- ПАРСЕР .TXT ---
-
-private fun parseTxt(inputStream: InputStream, fileName: String?): Book {
-    val text = inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-    val paragraphs = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
-    if (paragraphs.isEmpty()) {
-        throw IllegalArgumentException("Файл .txt пуст")
-    }
-    val title = fileName?.substringBeforeLast(".")?.trim()?.ifEmpty { "Книга" } ?: "Книга"
     return Book(
-        id = UUID.randomUUID().toString(),
-        title = title,
-        author = "TXT документ",
+        title = cleanTitle,
+        author = cleanAuthor,
+        language = language,
+        totalParagraphs = paragraphs.size,
+        paragraphs = paragraphs,
+        chapters = chapters,
+        images = imagesMap.map { BookImage(it.key, it.value) }
+    )
+}
+
+private fun extractHtmlChapterTitle(html: String): String? {
+    val tagPatterns = listOf(
+        Regex("<h1\\b[^>]*>([\\s\\S]*?)</h1>", RegexOption.IGNORE_CASE),
+        Regex("<h2\\b[^>]*>([\\s\\S]*?)</h2>", RegexOption.IGNORE_CASE),
+        Regex("<h3\\b[^>]*>([\\s\\S]*?)</h3>", RegexOption.IGNORE_CASE),
+        Regex("<title\\b[^>]*>([\\s\\S]*?)</title>", RegexOption.IGNORE_CASE)
+    )
+    for (regex in tagPatterns) {
+        val match = regex.find(html) ?: continue
+        val cleaned = decodeHtmlEntities(match.groupValues[1].replace(Regex("<[^>]+>"), " "))
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isNotEmpty() && cleaned.length <= 120) {
+            return cleaned
+        }
+    }
+    return null
+}
+
+private fun extractHtmlBlocks(html: String): List<String> {
+    // 1. Убираем <head>...</head> и <script>/<style>
+    var body = html
+        .replace(Regex("<head\\b[^>]*>[\\s\\S]*?</head>", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("<style\\b[^>]*>[\\s\\S]*?</style>", RegexOption.IGNORE_CASE), " ")
+        .replace(Regex("<script\\b[^>]*>[\\s\\S]*?</script>", RegexOption.IGNORE_CASE), " ")
+
+    // 2. Достаём картинки из <svg><image xlink:href="..."/></svg> (часто так делают обложки в EPUB3)
+    val svgRegex = Regex("<svg\\b[^>]*>([\\s\\S]*?)</svg>", RegexOption.IGNORE_CASE)
+    val svgImageHrefRegex = Regex("(?:xlink:)?href\\s*=\\s*(?:[\"']([^\"']+)[\"']|([^\\s/>]+))", RegexOption.IGNORE_CASE)
+    body = svgRegex.replace(body) { match ->
+        val inner = match.groupValues[1]
+        val imgMatch = svgImageHrefRegex.find(inner)
+        if (imgMatch != null) {
+            val src = imgMatch.groupValues[1].ifEmpty { imgMatch.groupValues[2] }
+            "\n[[IMG_SRC:$src]]\n"
+        } else {
+            " "
+        }
+    }
+
+    // 3. Достаём обычные теги <img> и <image>
+    val imgTagRegex = Regex("<(?:img|image)\\b[^>]*>", RegexOption.IGNORE_CASE)
+    val srcOrHrefRegex = Regex("(?:src|(?:xlink:)?href)\\s*=\\s*(?:[\"']([^\"']+)[\"']|([^\\s/>]+))", RegexOption.IGNORE_CASE)
+    body = imgTagRegex.replace(body) { match ->
+        val imgTag = match.value
+        val srcMatch = srcOrHrefRegex.find(imgTag)
+        if (srcMatch != null) {
+            val src = srcMatch.groupValues[1].ifEmpty { srcMatch.groupValues[2] }
+            "\n[[IMG_SRC:$src]]\n"
+        } else {
+            " "
+        }
+    }
+
+    // 4. Разбиваем по блочным HTML-тегам и переносам строк
+    val blockSplitRegex = Regex(
+        "(?:</?(?:p|div|h[1-6]|li|blockquote|tr|section|article|figcaption|figure|hr)|<br)\\b[^>]*>|\\n",
+        RegexOption.IGNORE_CASE
+    )
+
+    return body.split(blockSplitRegex)
+        .map { raw ->
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("[[IMG_SRC:") && trimmed.endsWith("]]")) {
+                trimmed
+            } else {
+                val noTags = trimmed.replace(Regex("<[^>]+>"), " ")
+                decodeHtmlEntities(noTags)
+                    .replace(Regex("\\s+"), " ")
+                    .trim()
+            }
+        }
+        .filter { it.isNotEmpty() }
+}
+
+private fun decodeHtmlEntities(text: String): String {
+    var result = text
+        .replace("&nbsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&laquo;", "«")
+        .replace("&raquo;", "»")
+        .replace("&ldquo;", "“")
+        .replace("&rdquo;", "”")
+        .replace("&lsquo;", "‘")
+        .replace("&rsquo;", "’")
+        .replace("&hellip;", "…")
+        .replace("&apos;", "'")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+
+    // Декодируем числовые сущности &#8212; и &#x2014;
+    val numericRegex = Regex("&#(x?[0-9a-fA-F]+);")
+    result = numericRegex.replace(result) { match ->
+        val codeStr = match.groupValues[1]
+        try {
+            val code = if (codeStr.startsWith("x", ignoreCase = true)) {
+                codeStr.substring(1).toInt(16)
+            } else {
+                codeStr.toInt(10)
+            }
+            String(Character.toChars(code))
+        } catch (_: Exception) {
+            match.value
+        }
+    }
+    return result
+}
+
+// ==================== DOCX ====================
+
+private fun parseDocx(zip: ZipFile, fileName: String): Book {
+    val docEntry = zip.getEntry("word/document.xml")
+        ?: throw IllegalStateException("Некорректный DOCX: отсутствует word/document.xml")
+
+    val paragraphs = mutableListOf<String>()
+
+    zip.getInputStream(docEntry).use { stream ->
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(stream, null)
+
+        var inParagraph = false
+        val currentPara = StringBuilder()
+
+        var event = parser.eventType
+        while (event != XmlPullParser.END_DOCUMENT) {
+            when (event) {
+                XmlPullParser.START_TAG -> {
+                    val tag = parser.name ?: ""
+                    if (tag == "w:p" || tag == "p") {
+                        inParagraph = true
+                        currentPara.clear()
+                    } else if (inParagraph && (tag == "w:tab" || tag == "tab")) {
+                        currentPara.append(' ')
+                    }
+                }
+                XmlPullParser.TEXT -> {
+                    if (inParagraph) {
+                        currentPara.append(parser.text ?: "")
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    val tag = parser.name ?: ""
+                    if (tag == "w:p" || tag == "p") {
+                        val text = currentPara.toString()
+                            .replace(Regex("\\s+"), " ")
+                            .trim()
+                        if (text.isNotEmpty()) {
+                            paragraphs.add(text)
+                        }
+                        inParagraph = false
+                        currentPara.clear()
+                    }
+                }
+            }
+            event = parser.next()
+        }
+    }
+
+    return Book(
+        title = fallbackTitle("", fileName),
+        author = "DOCX документ",
         language = "en",
-        currentParagraph = 0,
         totalParagraphs = paragraphs.size,
         paragraphs = paragraphs
     )
 }
 
-// --- ПАРСЕР .EPUB ---
+// ==================== TXT ====================
 
-private data class EpubInfo(
-    val title: String,
-    val author: String,
-    val language: String,
-    val chapterPaths: List<String>
-)
-
-private fun parseEpub(epubFile: File): Book {
-    ZipFile(epubFile).use { zip ->
-        val info = readEpubInfo(zip)
-
-        val paths = if (info.chapterPaths.isNotEmpty()) {
-            info.chapterPaths
-        } else {
-            zip.entries().toList()
-                .filter {
-                    !it.isDirectory && (
-                            it.name.endsWith(".xhtml", ignoreCase = true) ||
-                                    it.name.endsWith(".html", ignoreCase = true) ||
-                                    it.name.endsWith(".htm", ignoreCase = true)
-                            )
-                }
-                .sortedBy { it.name }
-                .map { it.name }
-        }
-
-        val paragraphs = mutableListOf<String>()
-        for (path in paths) {
-            val entry = zip.getEntry(path)
-                ?: zip.getEntry(URLDecoder.decode(path, "UTF-8"))
-                ?: zip.entries().toList().firstOrNull {
-                    it.name.equals(path, ignoreCase = true) ||
-                            it.name.equals(URLDecoder.decode(path, "UTF-8"), ignoreCase = true)
-                }
-                ?: continue
-
-            val html = zip.getInputStream(entry).bufferedReader(Charsets.UTF_8).use { it.readText() }
-            paragraphs.addAll(htmlToParagraphs(html))
-        }
-
-        if (paragraphs.isEmpty()) {
-            throw IllegalArgumentException("В файле .epub не найден текст")
-        }
-
-        return Book(
-            id = UUID.randomUUID().toString(),
-            title = info.title,
-            author = info.author,
-            language = info.language,
-            currentParagraph = 0,
-            totalParagraphs = paragraphs.size,
-            paragraphs = paragraphs
-        )
-    }
-}
-
-private fun readEpubInfo(zip: ZipFile): EpubInfo {
-    var title = "Без названия"
-    var author = "Неизвестный автор"
-    var language = "en"
-    val chapterPaths = mutableListOf<String>()
-
-    // 1. Находим путь к файлу .opf внутри META-INF/container.xml
-    val containerEntry = zip.getEntry("META-INF/container.xml")
-        ?: zip.entries().toList().firstOrNull { it.name.equals("META-INF/container.xml", ignoreCase = true) }
-
-    var opfPath: String? = null
-    if (containerEntry != null) {
-        opfPath = zip.getInputStream(containerEntry).use { stream ->
-            val parser = Xml.newPullParser()
-            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-            parser.setInput(stream, null)
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                if (event == XmlPullParser.START_TAG && parser.name?.substringAfter(':') == "rootfile") {
-                    val path = parser.getAttributeValue(null, "full-path")
-                    if (!path.isNullOrEmpty()) return@use path
-                }
-                event = parser.next()
-            }
-            null
-        }
-    }
-    if (opfPath == null) {
-        opfPath = zip.entries().toList().firstOrNull {
-            !it.isDirectory && it.name.endsWith(".opf", ignoreCase = true)
-        }?.name
-    }
-
-    // 2. Читаем название, автора, язык и правильный порядок глав из .opf
-    if (opfPath != null) {
-        val decodedOpfPath = URLDecoder.decode(opfPath, "UTF-8")
-        val opfEntry = zip.getEntry(opfPath)
-            ?: zip.getEntry(decodedOpfPath)
-            ?: zip.entries().toList().firstOrNull {
-                it.name.equals(opfPath, ignoreCase = true) ||
-                        it.name.equals(decodedOpfPath, ignoreCase = true)
-            }
-
-        val actualOpfPath = opfEntry?.name ?: opfPath
-        val opfDir = if (actualOpfPath.contains('/')) actualOpfPath.substringBeforeLast('/') + "/" else ""
-
-        if (opfEntry != null) {
-            val manifest = mutableMapOf<String, String>()
-            val spineIds = mutableListOf<String>()
-
-            zip.getInputStream(opfEntry).use { stream ->
-                val parser = Xml.newPullParser()
-                parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-                parser.setInput(stream, null)
-
-                var tag = ""
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    when (event) {
-                        XmlPullParser.START_TAG -> {
-                            tag = parser.name?.substringAfter(':') ?: ""
-                            when (tag) {
-                                "item" -> {
-                                    val id = parser.getAttributeValue(null, "id")
-                                    val href = parser.getAttributeValue(null, "href")
-                                    val mediaType = parser.getAttributeValue(null, "media-type").orEmpty()
-                                    if (id != null && href != null &&
-                                        (mediaType.contains("html") || href.endsWith(".xhtml", true) || href.endsWith(".html", true) || href.endsWith(".htm", true))
-                                    ) {
-                                        manifest[id] = opfDir + href
-                                    }
-                                }
-                                "itemref" -> {
-                                    val idref = parser.getAttributeValue(null, "idref")
-                                    if (idref != null) spineIds.add(idref)
-                                }
-                            }
-                        }
-                        XmlPullParser.TEXT -> {
-                            val text = parser.text?.trim().orEmpty()
-                            if (text.isNotEmpty()) {
-                                when (tag) {
-                                    "title" -> if (title == "Без названия") title = text
-                                    "creator" -> if (author == "Неизвестный автор") author = text
-                                    "language" -> if (language == "en") language = text.uppercase()
-                                }
-                            }
-                        }
-                        XmlPullParser.END_TAG -> tag = ""
-                    }
-                    event = parser.next()
-                }
-            }
-
-            for (id in spineIds) {
-                manifest[id]?.let { chapterPaths.add(it) }
-            }
-        }
-    }
-
-    return EpubInfo(title, author, language, chapterPaths)
-}
-
-private fun htmlToParagraphs(html: String): List<String> {
-    val cleaned = html
-        .replace(Regex("<head[^>]*>.*?</head>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-        .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-        .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-        .replace(Regex("</(p|div|h1|h2|h3|h4|h5|h6|li|blockquote)>", RegexOption.IGNORE_CASE), "\n")
-        .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-
-    val plainText = Html.fromHtml(cleaned, Html.FROM_HTML_MODE_COMPACT).toString()
-
-    return plainText
-        .lines()
-        .map { it.replace('\u00A0', ' ').trim() }
+private fun parseTxt(file: File, fileName: String): Book {
+    val rawText = file.readText(Charsets.UTF_8)
+    val byBlankLine = rawText.split(Regex("\\r?\\n\\s*\\r?\\n"))
+        .map { it.replace(Regex("\\s+"), " ").trim() }
         .filter { it.isNotEmpty() }
+
+    val paragraphs = if (byBlankLine.size >= 3) {
+        byBlankLine
+    } else {
+        rawText.lines()
+            .map { it.replace(Regex("\\s+"), " ").trim() }
+            .filter { it.isNotEmpty() }
+    }
+
+    return Book(
+        title = fallbackTitle("", fileName),
+        author = "Текстовый файл",
+        language = "en",
+        totalParagraphs = paragraphs.size,
+        paragraphs = paragraphs
+    )
 }
 
-// --- ПАРСЕР .DOCX ---
+// ==================== ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ====================
 
-private fun parseDocx(docxFile: File, fileName: String?): Book {
-    ZipFile(docxFile).use { zip ->
-        var title = fileName?.substringAfterLast('/')?.substringBeforeLast(".")?.trim()
-            ?.ifEmpty { "Документ Word" }
-            ?: "Документ Word"
-        var author = "DOCX документ"
-
-        val coreEntry = zip.getEntry("docProps/core.xml")
-        if (coreEntry != null) {
-            zip.getInputStream(coreEntry).use { stream ->
-                val parser = Xml.newPullParser()
-                parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-                parser.setInput(stream, null)
-                var tag = ""
-                var event = parser.eventType
-                while (event != XmlPullParser.END_DOCUMENT) {
-                    when (event) {
-                        XmlPullParser.START_TAG -> tag = parser.name?.substringAfter(':') ?: ""
-                        XmlPullParser.TEXT -> {
-                            val text = parser.text?.trim().orEmpty()
-                            if (text.isNotEmpty()) {
-                                if (tag == "title") title = text
-                                if (tag == "creator") author = text
-                            }
-                        }
-                        XmlPullParser.END_TAG -> tag = ""
-                    }
-                    event = parser.next()
-                }
-            }
+private fun resolveDisplayName(context: Context, uri: Uri): String {
+    var name = "book"
+    context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+        val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+        if (idx >= 0 && cursor.moveToFirst()) {
+            name = cursor.getString(idx) ?: "book"
         }
+    }
+    return name
+}
 
-        val docEntry = zip.getEntry("word/document.xml")
-            ?: throw IllegalArgumentException("Не найден текст внутри .docx")
-
-        val paragraphs = mutableListOf<String>()
-        zip.getInputStream(docEntry).use { stream ->
-            val parser = Xml.newPullParser()
-            parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-            parser.setInput(stream, null)
-
-            var inParagraph = false
-            var inText = false
-            val currentParagraph = StringBuilder()
-
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                val rawName = parser.name.orEmpty()
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        when {
-                            rawName == "w:p" || rawName.endsWith(":p") || rawName == "p" -> {
-                                inParagraph = true
-                                currentParagraph.clear()
-                            }
-                            rawName == "w:t" || rawName.endsWith(":t") || rawName == "t" -> {
-                                inText = true
-                            }
-                            rawName.endsWith("tab") || rawName.endsWith("br") -> {
-                                if (inParagraph) currentParagraph.append(" ")
-                            }
-                        }
-                    }
-                    XmlPullParser.TEXT -> {
-                        if (inParagraph && inText) {
-                            currentParagraph.append(parser.text)
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        when {
-                            rawName == "w:t" || rawName.endsWith(":t") || rawName == "t" -> {
-                                inText = false
-                            }
-                            rawName == "w:p" || rawName.endsWith(":p") || rawName == "p" -> {
-                                inParagraph = false
-                                inText = false
-                                val text = currentParagraph.toString().trim()
-                                if (text.isNotEmpty()) {
-                                    paragraphs.add(text)
-                                }
-                            }
-                        }
-                    }
-                }
-                event = parser.next()
-            }
+private fun isZipFile(file: File): Boolean {
+    return try {
+        FileInputStream(file).use { input ->
+            val header = ByteArray(4)
+            val read = input.read(header)
+            read >= 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
         }
+    } catch (_: Exception) {
+        false
+    }
+}
 
-        if (paragraphs.isEmpty()) {
-            throw IllegalArgumentException("В файле .docx не найден текст")
+private fun looksLikeFb2(file: File): Boolean {
+    return try {
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(512)
+            val read = input.read(buffer)
+            if (read <= 0) return false
+            val head = String(buffer, 0, read, Charsets.UTF_8).trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+            head.startsWith("<?xml") || head.startsWith("<FictionBook")
         }
+    } catch (_: Exception) {
+        false
+    }
+}
 
-        return Book(
-            id = UUID.randomUUID().toString(),
-            title = title,
-            author = author,
-            language = "en",
-            currentParagraph = 0,
-            totalParagraphs = paragraphs.size,
-            paragraphs = paragraphs
-        )
+private fun fallbackTitle(parsedTitle: String, fileName: String): String {
+    if (parsedTitle.isNotBlank() &&
+        !parsedTitle.equals("Без названия", ignoreCase = true) &&
+        !parsedTitle.equals("book", ignoreCase = true)
+    ) {
+        return parsedTitle
+    }
+    return fileName
+        .replace(Regex("\\.(fb2|epub|docx|doc|txt|zip)+$", RegexOption.IGNORE_CASE), "")
+        .replace('_', ' ')
+        .trim()
+        .ifBlank { "Без названия" }
+}
+
+private fun getXmlAttr(parser: XmlPullParser, targetName: String): String? {
+    for (i in 0 until parser.attributeCount) {
+        val attrName = parser.getAttributeName(i) ?: continue
+        if (attrName == targetName || attrName.endsWith(":$targetName")) {
+            return parser.getAttributeValue(i)
+        }
+    }
+    return null
+}
+
+private fun resolveZipPath(baseDir: String, relativePath: String): String {
+    val cleanRel = try {
+        URLDecoder.decode(relativePath.trim(), "UTF-8")
+    } catch (_: Exception) {
+        relativePath.trim()
+    }.substringBefore('#').substringBefore('?')
+
+    val normalizedBase = if (baseDir.isEmpty() || baseDir.endsWith("/")) baseDir else "$baseDir/"
+    val combined = if (cleanRel.startsWith("/")) cleanRel.removePrefix("/") else normalizedBase + cleanRel
+
+    val stack = mutableListOf<String>()
+    for (part in combined.split('/')) {
+        when {
+            part.isEmpty() || part == "." -> continue
+            part == ".." -> if (stack.isNotEmpty()) stack.removeAt(stack.lastIndex)
+            else -> stack.add(part)
+        }
+    }
+    return stack.joinToString("/")
+}
+
+private fun findZipEntry(zip: ZipFile, targetPath: String): java.util.zip.ZipEntry? {
+    val cleanTarget = targetPath.removePrefix("/")
+    zip.getEntry(cleanTarget)?.let { return it }
+
+    val decoded = try {
+        URLDecoder.decode(cleanTarget, "UTF-8")
+    } catch (_: Exception) {
+        cleanTarget
+    }
+    zip.getEntry(decoded)?.let { return it }
+
+    // Поиск без учёта регистра
+    val entries = zip.entries().asSequence().toList()
+    entries.firstOrNull { it.name.equals(cleanTarget, ignoreCase = true) }?.let { return it }
+    entries.firstOrNull { it.name.equals(decoded, ignoreCase = true) }?.let { return it }
+
+    // Запасной поиск по имени файла
+    val targetBase = decoded.substringAfterLast('/')
+    if (targetBase.isNotEmpty()) {
+        entries.firstOrNull { entry ->
+            !entry.isDirectory && entry.name.substringAfterLast('/').equals(targetBase, ignoreCase = true)
+        }?.let { return it }
+    }
+
+    return null
+}
+
+private fun extensionFromMimeOrPath(mimeType: String, path: String): String {
+    val lowerPath = path.lowercase()
+    when {
+        lowerPath.endsWith(".png") -> return "png"
+        lowerPath.endsWith(".webp") -> return "webp"
+        lowerPath.endsWith(".gif") -> return "gif"
+        lowerPath.endsWith(".bmp") -> return "bmp"
+        lowerPath.endsWith(".jpg") || lowerPath.endsWith(".jpeg") -> return "jpg"
+    }
+    return when {
+        mimeType.contains("png", ignoreCase = true) -> "png"
+        mimeType.contains("webp", ignoreCase = true) -> "webp"
+        mimeType.contains("gif", ignoreCase = true) -> "gif"
+        mimeType.contains("bmp", ignoreCase = true) -> "bmp"
+        else -> "jpg"
     }
 }

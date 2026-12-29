@@ -99,7 +99,7 @@ fun BookCardPreview() {
     LinguaReadTheme {
         BookCard(
             book = Book(
-                id = "1",
+                id = 1L,
                 title = "The Hobbit",
                 author = "J.R.R. Tolkien",
                 language = "EN",
