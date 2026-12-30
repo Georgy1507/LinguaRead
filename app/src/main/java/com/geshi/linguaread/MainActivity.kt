@@ -76,6 +76,8 @@ fun LinguaReadApp() {
                         },
                         onBackClick = {
                             selectedBook = null
+                            // Обновляем библиотеку: «Читаю сейчас» пересортируется по времени открытия
+                            books = bookStorage.getAllBooks()
                         },
                         onSaveProgress = { currentPara ->
                             bookStorage.updateProgress(currentBook.id, currentPara)
@@ -123,6 +125,9 @@ fun LinguaReadApp() {
                     LibraryScreen(
                         books = books,
                         onBookClick = { clickedBook ->
+                            // Отмечаем время открытия — от него зависит порядок в «Читаю сейчас»
+                            bookStorage.markOpened(clickedBook.id)
+
                             val paragraphs = bookStorage.loadParagraphs(clickedBook.id)
                             val chapters = bookStorage.loadChapters(clickedBook.id)
                             selectedBook = clickedBook.copy(
@@ -157,7 +162,11 @@ fun LinguaReadApp() {
                                         Toast.LENGTH_SHORT
                                     ).show()
                                 }
+
+                                // Импортированную книгу сразу открываем, значит она теперь читается
+                                bookStorage.markOpened(bookId)
                                 books = bookStorage.getAllBooks()
+
                                 selectedBook = importedBook.copy(
                                     id = bookId,
                                     currentParagraph = existing?.currentParagraph ?: 0,

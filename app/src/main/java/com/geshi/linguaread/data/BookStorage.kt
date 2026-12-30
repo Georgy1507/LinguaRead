@@ -5,16 +5,16 @@ import android.content.Context
 import android.database.Cursor
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
-import android.util.Log
 import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.model.BookImage
 import com.geshi.linguaread.model.Chapter
 import com.geshi.linguaread.model.SavedWord
 import java.io.File
+import android.util.Log
 
 private const val TAG = "BookStorage"
 private const val DB_NAME = "linguaread.db"
-private const val DB_VERSION = 4
+private const val DB_VERSION = 5
 
 private val BOOKS_TABLE_SQL = """
     CREATE TABLE IF NOT EXISTS books (
@@ -24,7 +24,8 @@ private val BOOKS_TABLE_SQL = """
         language TEXT NOT NULL,
         current_paragraph INTEGER NOT NULL DEFAULT 0,
         total_paragraphs INTEGER NOT NULL DEFAULT 0,
-        content_hash TEXT NOT NULL DEFAULT ''
+        content_hash TEXT NOT NULL DEFAULT '',
+        last_opened_at INTEGER NOT NULL DEFAULT 0
     )
 """.trimIndent()
 
@@ -41,8 +42,8 @@ class BookStorage(private val context: Context) :
     SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
 
     override fun onCreate(db: SQLiteDatabase) {
-        db.execSQL(BOOKS_TABLE_SQL)
         db.execSQL(WORDS_TABLE_SQL)
+        db.execSQL(BOOKS_TABLE_SQL)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -54,6 +55,9 @@ class BookStorage(private val context: Context) :
         }
         if (oldVersion < 4) {
             addContentHashColumnIfMissing(db)
+        }
+        if (oldVersion < 5) {
+            addLastOpenedColumnIfMissing(db)
         }
     }
 
@@ -132,28 +136,36 @@ class BookStorage(private val context: Context) :
     }
 
     private fun addContentHashColumnIfMissing(db: SQLiteDatabase) {
+        addColumnIfMissing(db, "content_hash", "TEXT NOT NULL DEFAULT ''")
+    }
+
+    private fun addLastOpenedColumnIfMissing(db: SQLiteDatabase) {
+        addColumnIfMissing(db, "last_opened_at", "INTEGER NOT NULL DEFAULT 0")
+    }
+
+    private fun addColumnIfMissing(db: SQLiteDatabase, column: String, definition: String) {
         val exists = try {
             db.rawQuery("PRAGMA table_info(books)", null).use { c ->
                 val nameIdx = c.getColumnIndexOrThrow("name")
                 var found = false
                 while (c.moveToNext()) {
-                    if (c.getString(nameIdx).equals("content_hash", ignoreCase = true)) {
+                    if (c.getString(nameIdx).equals(column, ignoreCase = true)) {
                         found = true
                     }
                 }
                 found
             }
         } catch (e: Exception) {
-            Log.e(TAG, "Не удалось проверить колонку content_hash", e)
+            Log.e(TAG, "Не удалось проверить колонку $column", e)
             false
         }
 
         if (!exists) {
             try {
-                db.execSQL("ALTER TABLE books ADD COLUMN content_hash TEXT NOT NULL DEFAULT ''")
-                Log.d(TAG, "Добавлена колонка content_hash")
+                db.execSQL("ALTER TABLE books ADD COLUMN $column $definition")
+                Log.d(TAG, "Добавлена колонка $column")
             } catch (e: Exception) {
-                Log.e(TAG, "Не удалось добавить колонку content_hash", e)
+                Log.e(TAG, "Не удалось добавить колонку $column", e)
             }
         }
     }
@@ -166,6 +178,7 @@ class BookStorage(private val context: Context) :
             put("current_paragraph", book.currentParagraph)
             put("total_paragraphs", book.paragraphs.size)
             put("content_hash", book.sourceHash)
+            put("last_opened_at", book.lastOpenedAt)
         }
 
         val id = writableDatabase.insert("books", null, values)
@@ -195,6 +208,21 @@ class BookStorage(private val context: Context) :
             Log.d(TAG, "Книга id = $bookId удалена (строк из базы: $deleted)")
         } catch (e: Exception) {
             Log.e(TAG, "Не удалось удалить книгу id = $bookId", e)
+        }
+    }
+
+    /**
+     * Отмечает книгу как открытую только что — по этому времени строится список «Читаю сейчас».
+     */
+    fun markOpened(bookId: Long) {
+        if (bookId <= 0L) return
+        try {
+            val values = ContentValues().apply {
+                put("last_opened_at", System.currentTimeMillis())
+            }
+            writableDatabase.update("books", values, "id = ?", arrayOf(bookId.toString()))
+        } catch (e: Exception) {
+            Log.w(TAG, "Не удалось отметить открытие книги id = $bookId", e)
         }
     }
 
@@ -237,13 +265,17 @@ class BookStorage(private val context: Context) :
         return null
     }
 
+    /**
+     * Все книги: сначала те, которые открывали недавно, потом ни разу не открытые
+     * (у них last_opened_at = 0), свежедобавленные выше.
+     */
     fun getAllBooks(): List<Book> {
         val result = mutableListOf<Book>()
         val cursor = readableDatabase.query(
             "books",
             null,
             null, null, null, null,
-            "id DESC"
+            "last_opened_at DESC, id DESC"
         )
 
         cursor.use { c ->
@@ -265,6 +297,9 @@ class BookStorage(private val context: Context) :
         val hashIndex = c.getColumnIndex("content_hash")
         val hash = if (hashIndex >= 0) c.getString(hashIndex) ?: "" else ""
 
+        val openedIndex = c.getColumnIndex("last_opened_at")
+        val lastOpened = if (openedIndex >= 0) c.getLong(openedIndex) else 0L
+
         if (id <= 0L) {
             Log.w(TAG, "В books найдена строка с id = $id (title = $title)")
         }
@@ -276,7 +311,8 @@ class BookStorage(private val context: Context) :
             language = language,
             currentParagraph = current,
             totalParagraphs = total,
-            sourceHash = hash
+            sourceHash = hash,
+            lastOpenedAt = lastOpened
         )
     }
 

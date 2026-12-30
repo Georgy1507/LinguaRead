@@ -17,7 +17,10 @@ data class Book(
     val images: List<BookImage> = emptyList(),
     // SHA-256 содержимого файла, из которого книга импортирована.
     // Нужен, чтобы один и тот же файл не добавлялся в библиотеку дважды.
-    val sourceHash: String = ""
+    val sourceHash: String = "",
+    // Когда книгу последний раз открывали (миллисекунды, 0 — ни разу).
+    // По этому полю строится список «Читаю сейчас».
+    val lastOpenedAt: Long = 0L
 ) {
     val progressPercent: Int
         get() = if (totalParagraphs <= 0) {

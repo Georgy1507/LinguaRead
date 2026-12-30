@@ -2,15 +2,20 @@ package com.geshi.linguaread.ui
 
 import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,8 +30,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -35,11 +40,11 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -47,12 +52,13 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -69,10 +75,15 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.geshi.linguaread.data.ReaderFontStyle
@@ -81,17 +92,52 @@ import com.geshi.linguaread.data.ReaderTextAlign
 import com.geshi.linguaread.data.ReaderThemeMode
 import com.geshi.linguaread.data.translateText
 import com.geshi.linguaread.model.Book
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.yield
 import java.io.File
 
-private data class TextSelection(
-    val startParagraph: Int,
-    val startOffset: Int,
-    val endParagraph: Int,
-    val endOffset: Int
+// --- МОДЕЛЬ СТРАНИЦ ---
+
+private sealed interface BookBlock {
+    val paragraphIndex: Int
+
+    data class Text(
+        override val paragraphIndex: Int,
+        val start: Int,
+        val end: Int
+    ) : BookBlock
+
+    data class Image(
+        override val paragraphIndex: Int,
+        val fileName: String
+    ) : BookBlock
+}
+
+private data class BookContent(
+    val fullText: String,
+    val blocks: List<BookBlock>
 )
+
+private sealed interface ReaderPage {
+    val firstParagraph: Int
+    val lastParagraph: Int
+
+    data class TextPage(
+        val start: Int,
+        val end: Int,
+        override val firstParagraph: Int,
+        override val lastParagraph: Int
+    ) : ReaderPage
+
+    data class ImagePage(
+        val fileName: String,
+        override val firstParagraph: Int
+    ) : ReaderPage {
+        override val lastParagraph: Int get() = firstParagraph
+    }
+}
+
+private val whitespaceRegex = Regex("\\s+")
 
 private fun extractImageMarker(paragraph: String): String? {
     if (paragraph.startsWith("[[IMG:") && paragraph.endsWith("]]")) {
@@ -100,63 +146,178 @@ private fun extractImageMarker(paragraph: String): String? {
     return null
 }
 
-private fun extractMultiParagraphPhrase(
-    paragraphs: List<String>,
-    sel: TextSelection
-): String {
-    val parts = mutableListOf<String>()
-    for (i in sel.startParagraph..sel.endParagraph) {
-        // Защита: выделение могло остаться от предыдущего списка абзацев
-        if (i !in paragraphs.indices) continue
-        val text = paragraphs[i]
-        if (text.isEmpty() || extractImageMarker(text) != null) continue
-        val slice = when (i) {
-            sel.startParagraph -> text.substring(sel.startOffset.coerceIn(0, text.length))
-            sel.endParagraph -> text.substring(0, (sel.endOffset + 1).coerceIn(0, text.length))
-            else -> text
-        }
-        val trimmed = slice.trim()
-        if (trimmed.isNotEmpty()) {
-            parts.add(trimmed)
+/**
+ * Разбивает книгу на страницы точно по размеру экрана.
+ * Абзацы меряются тем же стилем, которым потом рисуются, поэтому
+ * страница никогда не переполняется и текст не обрезается.
+ */
+private suspend fun paginateBook(
+    fullText: String,
+    blocks: List<BookBlock>,
+    measurer: TextMeasurer,
+    style: TextStyle,
+    pageWidthPx: Int,
+    pageHeightPx: Float
+): List<ReaderPage> {
+    if (pageWidthPx <= 0 || pageHeightPx <= 0f) return emptyList()
+
+    val constraints = Constraints(maxWidth = pageWidthPx)
+    val usableHeight = pageHeightPx - 2f
+
+    // Высота пустой строки между абзацами ("\n\n")
+    val singleLine = measurer.measure("A", style, constraints = constraints)
+    val withBlankLine = measurer.measure("A\n\nA", style, constraints = constraints)
+    val paragraphGapPx =
+        (withBlankLine.size.height - 2 * singleLine.size.height).toFloat().coerceAtLeast(0f)
+
+    val pages = mutableListOf<ReaderPage>()
+    var pageStart = -1
+    var pageEnd = -1
+    var firstPara = -1
+    var lastPara = -1
+    var usedHeight = 0f
+
+    fun flushPage() {
+        if (pageStart >= 0) {
+            pages.add(ReaderPage.TextPage(pageStart, pageEnd, firstPara, lastPara))
+            pageStart = -1
+            pageEnd = -1
+            usedHeight = 0f
         }
     }
-    return parts.joinToString(" ")
+
+    for (block in blocks) {
+        yield()
+
+        if (block is BookBlock.Image) {
+            flushPage()
+            pages.add(ReaderPage.ImagePage(block.fileName, block.paragraphIndex))
+            continue
+        }
+        block as BookBlock.Text
+
+        var sliceStart = block.start
+        var remaining = fullText.substring(block.start, block.end)
+
+        while (remaining.isNotEmpty()) {
+            val gap = if (pageStart >= 0) paragraphGapPx else 0f
+            val layout = measurer.measure(
+                text = remaining,
+                style = style,
+                constraints = constraints,
+                overflow = TextOverflow.Clip,
+                softWrap = true
+            )
+            val available = usableHeight - usedHeight - gap
+
+            if (layout.size.height.toFloat() <= available) {
+                if (pageStart < 0) {
+                    pageStart = sliceStart
+                    firstPara = block.paragraphIndex
+                }
+                pageEnd = block.end
+                lastPara = block.paragraphIndex
+                usedHeight += gap + layout.size.height.toFloat()
+                break
+            }
+
+            var fitLines = 0
+            while (fitLines < layout.lineCount && layout.getLineBottom(fitLines) <= available) {
+                fitLines++
+            }
+            if (fitLines == 0) {
+                if (pageStart >= 0) {
+                    flushPage()
+                    continue
+                }
+                fitLines = 1
+            }
+
+            var endChar = layout.getLineEnd(fitLines - 1, visibleEnd = true)
+            if (endChar <= 0) endChar = layout.getLineEnd(fitLines - 1).coerceAtLeast(1)
+
+            if (pageStart < 0) {
+                pageStart = sliceStart
+                firstPara = block.paragraphIndex
+            }
+            pageEnd = sliceStart + endChar
+            lastPara = block.paragraphIndex
+            flushPage()
+
+            sliceStart += endChar
+            remaining = remaining.substring(endChar)
+            while (remaining.isNotEmpty() && remaining[0].isWhitespace()) {
+                sliceStart++
+                remaining = remaining.substring(1)
+            }
+        }
+    }
+    flushPage()
+    return pages
 }
 
+private fun findPageForParagraph(pages: List<ReaderPage>, paragraph: Int): Int {
+    if (pages.isEmpty()) return 0
+    val exact = pages.indexOfFirst { paragraph in it.firstParagraph..it.lastParagraph }
+    if (exact >= 0) return exact
+    val next = pages.indexOfFirst { it.firstParagraph > paragraph }
+    return if (next >= 0) next else pages.lastIndex
+}
+
+/**
+ * Поиск слова по тапу. Координаты приходят уже в системе координат самого Text,
+ * поэтому никаких пересчётов через отступы списка не нужно — выделяется ровно
+ * то слово, по которому тапнули.
+ */
 private fun findWordRange(
-    paragraph: String,
+    text: String,
     tapOffset: Offset,
     layoutResult: TextLayoutResult
 ): IntRange? {
-    if (paragraph.isEmpty() || extractImageMarker(paragraph) != null) return null
+    if (text.isEmpty()) return null
+    if (tapOffset.y < 0f || tapOffset.y > layoutResult.size.height.toFloat()) return null
 
     val line = layoutResult.getLineForVerticalPosition(tapOffset.y)
     if (tapOffset.x > layoutResult.getLineRight(line) + 24f) return null
 
-    val rawOffset = layoutResult.getOffsetForPosition(tapOffset)
-        .coerceIn(0, paragraph.lastIndex)
+    val rawOffset = offsetAtPosition(layoutResult, tapOffset, text.length)
 
     val targetOffset = if (
-        !paragraph[rawOffset].isLetterOrDigit() &&
+        !text[rawOffset].isLetterOrDigit() &&
         rawOffset > 0 &&
-        paragraph[rawOffset - 1].isLetterOrDigit()
+        text[rawOffset - 1].isLetterOrDigit()
     ) {
         rawOffset - 1
     } else {
         rawOffset
     }
 
+    if (!text[targetOffset].isLetterOrDigit()) return null
+
     val wordRange = layoutResult.getWordBoundary(targetOffset)
-    val start = wordRange.min.coerceIn(0, paragraph.length)
-    val endExclusive = wordRange.max.coerceIn(0, paragraph.length)
+    val start = wordRange.min.coerceIn(0, text.length)
+    val endExclusive = wordRange.max.coerceIn(0, text.length)
     if (start >= endExclusive) return null
 
-    val wordText = paragraph.substring(start, endExclusive)
+    val wordText = text.substring(start, endExclusive)
     return if (wordText.any { it.isLetterOrDigit() }) {
         start until endExclusive
     } else {
         null
     }
+}
+
+private fun offsetAtPosition(
+    layoutResult: TextLayoutResult,
+    pos: Offset,
+    textLength: Int
+): Int {
+    if (textLength <= 0) return 0
+    val clamped = Offset(
+        x = pos.x.coerceIn(0f, layoutResult.size.width.toFloat()),
+        y = pos.y.coerceIn(0f, (layoutResult.size.height - 1).coerceAtLeast(0).toFloat())
+    )
+    return layoutResult.getOffsetForPosition(clamped).coerceIn(0, textLength - 1)
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -178,15 +339,46 @@ fun ReaderScreen(
         if (book.paragraphs.isNotEmpty()) book.paragraphs else listOf("Текст книги не найден.")
     }
 
-    val listState = rememberLazyListState()
-    val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
     val coroutineScope = rememberCoroutineScope()
+    val measurer = rememberTextMeasurer(cacheSize = 512)
 
-    // Ключ book.id обязателен: при открытии другой книги выделение и лэйауты старые
-    val paragraphLayouts = remember(book.id) { mutableMapOf<Int, TextLayoutResult>() }
+    // Единый текст книги: абзацы разделены пустой строкой.
+    // Страницы — это диапазоны символов в этом тексте.
+    val bookContent = remember(book.id, imagesDir) {
+        val sb = StringBuilder()
+        val blocks = mutableListOf<BookBlock>()
+        var hasText = false
+        paragraphs.forEachIndexed { index, paragraph ->
+            val imageFileName = extractImageMarker(paragraph)
+            when {
+                imageFileName != null -> {
+                    if (imagesDir != null) blocks.add(BookBlock.Image(index, imageFileName))
+                }
+                paragraph.isBlank() -> Unit
+                else -> {
+                    if (hasText) sb.append("\n\n")
+                    val start = sb.length
+                    sb.append(paragraph)
+                    blocks.add(BookBlock.Text(index, start, sb.length))
+                    hasText = true
+                }
+            }
+        }
+        if (blocks.isEmpty()) {
+            sb.append("Текст книги не найден.")
+            blocks.add(BookBlock.Text(0, 0, sb.length))
+        }
+        BookContent(sb.toString(), blocks)
+    }
 
-    var currentSelection by remember(book.id) { mutableStateOf<TextSelection?>(null) }
+    var pages by remember(book.id) { mutableStateOf<List<ReaderPage>>(emptyList()) }
+    var pageIndex by remember(book.id) { mutableIntStateOf(0) }
+    var isPaginating by remember(book.id) { mutableStateOf(true) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Выделение живёт в координатах текущей страницы
+    var currentSelection by remember(book.id) { mutableStateOf<IntRange?>(null) }
     var displayedTitle by remember(book.id) { mutableStateOf("") }
     var translation by remember(book.id) { mutableStateOf("") }
     var isLoading by remember(book.id) { mutableStateOf(false) }
@@ -197,28 +389,88 @@ fun ReaderScreen(
 
     val translationCache = remember { mutableStateMapOf<String, String>() }
 
-    val isDraggingState = remember { mutableStateOf(false) }
-    val dragPosState = remember { mutableStateOf(Offset.Zero) }
-    val viewportHeightState = remember { mutableStateOf(0) }
+    val readerBackground = if (settings.themeMode.isSystem) {
+        MaterialTheme.colorScheme.background
+    } else {
+        settings.themeMode.background
+    }
+    val readerTextColor = if (settings.themeMode.isSystem) {
+        MaterialTheme.colorScheme.onBackground
+    } else {
+        settings.themeMode.textColor
+    }
+    val highlightColor = if (settings.themeMode.isSystem) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        settings.themeMode.highlightColor
+    }
+    val readerCardBg = if (settings.themeMode.isSystem) {
+        MaterialTheme.colorScheme.primaryContainer
+    } else {
+        settings.themeMode.cardColor
+    }
+    val readerCardTextColor = if (settings.themeMode.isSystem) {
+        MaterialTheme.colorScheme.onPrimaryContainer
+    } else {
+        settings.themeMode.textColor
+    }
+    val readerFontFamily = settings.fontStyle.fontFamily
+    val readerTextAlign: TextAlign = settings.textAlign.compose
 
-    LaunchedEffect(book.id) {
-        if (book.currentParagraph > 0) {
-            val targetItem = (book.currentParagraph + 1).coerceAtMost(paragraphs.lastIndex + 1)
-            listState.scrollToItem(targetItem)
+    // Один и тот же стиль для замера страниц и для отрисовки — иначе страницы "поплывут"
+    val textStyle = TextStyle(
+        fontSize = settings.fontSizeSp.sp,
+        lineHeight = (settings.fontSizeSp * 1.45f).sp,
+        fontFamily = readerFontFamily,
+        textAlign = readerTextAlign
+    )
+
+    // Разбивка на страницы. При смене шрифта/размера/выравнивания пересобираем,
+    // сохраняя место чтения по номеру абзаца.
+    LaunchedEffect(
+        book.id,
+        bookContent,
+        viewportSize,
+        settings.fontSizeSp,
+        settings.fontStyle,
+        settings.textAlign,
+        density.fontScale
+    ) {
+        if (viewportSize.width == 0 || viewportSize.height == 0) return@LaunchedEffect
+
+        val textWidthPx = viewportSize.width - with(density) { 32.dp.roundToPx() }
+        val textHeightPx = viewportSize.height - with(density) { 16.dp.toPx() }
+        if (textWidthPx <= 0 || textHeightPx <= 0f) return@LaunchedEffect
+
+        val anchorParagraph = pages.getOrNull(pageIndex)?.firstParagraph ?: book.currentParagraph
+
+        isPaginating = true
+        val newPages = paginateBook(
+            fullText = bookContent.fullText,
+            blocks = bookContent.blocks,
+            measurer = measurer,
+            style = textStyle,
+            pageWidthPx = textWidthPx,
+            pageHeightPx = textHeightPx
+        )
+        pages = newPages
+        pageIndex = findPageForParagraph(newPages, anchorParagraph)
+        currentSelection = null
+        isPaginating = false
+    }
+
+    // Прогресс сохраняем в абзацах — как раньше, библиотека ничего не заметит
+    LaunchedEffect(pageIndex, pages) {
+        val page = pages.getOrNull(pageIndex) ?: return@LaunchedEffect
+        onSaveProgress(page.firstParagraph)
+    }
+
+    fun goToPage(index: Int) {
+        val clamped = index.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+        if (clamped != pageIndex) {
+            pageIndex = clamped
+            currentSelection = null
         }
-
-        snapshotFlow { listState.firstVisibleItemIndex }
-            .distinctUntilChanged()
-            .collect { firstVisible ->
-                val totalItems = paragraphs.size + 1
-                val isAtBottom = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index == totalItems - 1
-                val currentPara = if (isAtBottom) {
-                    paragraphs.lastIndex
-                } else {
-                    (firstVisible - 1).coerceAtLeast(0)
-                }
-                onSaveProgress(currentPara)
-            }
     }
 
     fun requestTranslation(textToTranslate: String, titleToShow: String) {
@@ -260,116 +512,15 @@ fun ReaderScreen(
         isCurrentSaved = false
     }
 
-    fun findParagraphAndWord(screenPos: Offset): Pair<Int, IntRange>? {
-        val layoutInfo = listState.layoutInfo
-        val visibleParagraphs = layoutInfo.visibleItemsInfo.mapNotNull { item ->
-            val idx = (item.key as? String)?.removePrefix("para_")?.toIntOrNull()
-            if (idx != null && idx in paragraphs.indices) item to idx else null
-        }
-        if (visibleParagraphs.isEmpty()) return null
+    val activeSelection = currentSelection
+    val currentTitle = displayedTitle
+    val showTranslationCard = currentTitle.isNotEmpty() && (isLoading || translation.isNotEmpty())
+    val canSaveCurrent = !isLoading && translation.isNotEmpty() && !translation.startsWith("Ошибка:")
 
-        val directMatch = visibleParagraphs.firstOrNull { (item, _) ->
-            screenPos.y in item.offset.toFloat()..(item.offset + item.size).toFloat()
-        }
-
-        if (directMatch != null) {
-            val (item, idx) = directMatch
-            if (extractImageMarker(paragraphs[idx]) != null) return null
-            val layout = paragraphLayouts[idx] ?: return null
-            val localPos = Offset(
-                x = screenPos.x - layoutInfo.beforeContentPadding,
-                y = screenPos.y - item.offset
-            )
-            val wordRange = findWordRange(paragraphs[idx], localPos, layout)
-            return if (wordRange != null) idx to wordRange else null
-        }
-
-        val nearest = visibleParagraphs.minBy { (item, _) ->
-            val center = item.offset + item.size / 2f
-            kotlin.math.abs(screenPos.y - center)
-        }
-        val (item, idx) = nearest
-        if (extractImageMarker(paragraphs[idx]) != null) return null
-        val layout = paragraphLayouts[idx] ?: return null
-
-        val edgePos = if (screenPos.y < item.offset) {
-            Offset(0f, 0f)
-        } else {
-            Offset(layout.size.width.toFloat(), layout.size.height.toFloat())
-        }
-        val wordRange = findWordRange(paragraphs[idx], edgePos, layout)
-        return if (wordRange != null) idx to wordRange else null
-    }
-
-    fun updateDragEnd(screenPos: Offset) {
-        val anchor = currentSelection ?: return
-        val hit = findParagraphAndWord(screenPos) ?: return
-        val (hitPara, hitRange) = hit
-
-        currentSelection = normalizeSelection(
-            TextSelection(
-                startParagraph = anchor.startParagraph,
-                startOffset = anchor.startOffset,
-                endParagraph = hitPara,
-                endOffset = hitRange.last
-            )
-        )
-    }
-
-    LaunchedEffect(paragraphs) {
-        val edgeZonePx = with(density) { 72.dp.toPx() }
-        val scrollSpeedPx = 18f
-        while (true) {
-            if (isDraggingState.value && viewportHeightState.value > 0) {
-                val pos = dragPosState.value
-                val height = viewportHeightState.value.toFloat()
-                val delta = when {
-                    pos.y > height - edgeZonePx -> scrollSpeedPx
-                    pos.y < edgeZonePx -> -scrollSpeedPx
-                    else -> 0f
-                }
-                if (delta != 0f) {
-                    listState.scrollBy(delta)
-                    updateDragEnd(pos)
-                }
-            }
-            delay(16L)
-        }
-    }
-
-    val isDarkReader = if (settings.themeMode.isSystem) {
-        isSystemInDarkTheme()
-    } else {
-        settings.themeMode.isDark
-    }
-
-    val readerBackground = if (settings.themeMode.isSystem) {
-        MaterialTheme.colorScheme.background
-    } else {
-        settings.themeMode.background
-    }
-    val readerTextColor = if (settings.themeMode.isSystem) {
-        MaterialTheme.colorScheme.onBackground
-    } else {
-        settings.themeMode.textColor
-    }
-    val highlightColor = if (settings.themeMode.isSystem) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        settings.themeMode.highlightColor
-    }
-    val readerCardBg = if (settings.themeMode.isSystem) {
-        MaterialTheme.colorScheme.primaryContainer
-    } else {
-        settings.themeMode.cardColor
-    }
-    val readerCardTextColor = if (settings.themeMode.isSystem) {
-        MaterialTheme.colorScheme.onPrimaryContainer
-    } else {
-        settings.themeMode.textColor
-    }
-    val readerFontFamily = settings.fontStyle.fontFamily
-    val readerTextAlign: TextAlign = settings.textAlign.compose
+    val currentFirstParagraph = pages.getOrNull(pageIndex)?.firstParagraph ?: 0
+    val currentChapterTitle = book.chapters.lastOrNull {
+        it.paragraphIndex <= currentFirstParagraph
+    }?.title ?: book.author
 
     Scaffold(
         containerColor = readerBackground,
@@ -390,11 +541,23 @@ fun ReaderScreen(
                     }
                 },
                 title = {
-                    Text(
-                        text = book.title,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Column {
+                        Text(
+                            text = book.title,
+                            style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (book.author.isNotBlank()) {
+                            Text(
+                                text = book.author,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = readerTextColor.copy(alpha = 0.6f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 },
                 actions = {
                     TextButton(onClick = { showChaptersSheet = true }) {
@@ -407,222 +570,228 @@ fun ReaderScreen(
             )
         }
     ) { innerPadding ->
-        val activeSelection = currentSelection
-        val currentTitle = displayedTitle
-        val showTranslationCard = currentTitle.isNotEmpty() && (isLoading || translation.isNotEmpty())
-        val canSaveCurrent = !isLoading && translation.isNotEmpty() && !translation.startsWith("Ошибка:")
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            LazyColumn(
-                state = listState,
+            // --- ОБЛАСТЬ СТРАНИЦЫ ---
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .onSizeChanged { viewportHeightState.value = it.height }
-                    .pointerInput(paragraphs) {
-                        detectTapGestures(
-                            onTap = { tapPos ->
-                                val hit = findParagraphAndWord(tapPos) ?: return@detectTapGestures
-                                val (paraIdx, wordRange) = hit
-                                val rawWord = paragraphs[paraIdx].substring(wordRange)
-                                val cleanWord = rawWord
-                                    .trim(',', '.', '!', '?', ';', ':', '"', '«', '»', '(', ')', '—')
-                                    .lowercase()
-                                if (cleanWord.isNotEmpty()) {
-                                    currentSelection = TextSelection(
-                                        startParagraph = paraIdx,
-                                        startOffset = wordRange.first,
-                                        endParagraph = paraIdx,
-                                        endOffset = wordRange.last
-                                    )
-                                    requestTranslation(
-                                        textToTranslate = cleanWord,
-                                        titleToShow = cleanWord
-                                    )
-                                }
-                            }
-                        )
-                    }
-                    .pointerInput(paragraphs) {
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = { startPos ->
-                                val hit = findParagraphAndWord(startPos)
-                                if (hit != null) {
-                                    val (paraIdx, wordRange) = hit
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    isDraggingState.value = true
-                                    dragPosState.value = startPos
-                                    currentSelection = TextSelection(
-                                        startParagraph = paraIdx,
-                                        startOffset = wordRange.first,
-                                        endParagraph = paraIdx,
-                                        endOffset = wordRange.last
-                                    )
-                                }
-                            },
-                            onDrag = { change, _ ->
-                                if (!isDraggingState.value) return@detectDragGesturesAfterLongPress
+                    .onSizeChanged { viewportSize = it }
+                    .pointerInput(pages.size) {
+                        val swipeThresholdPx = with(density) { 48.dp.toPx() }
+                        var dragTotal = 0f
+                        detectHorizontalDragGestures(
+                            onDragStart = { dragTotal = 0f },
+                            onHorizontalDrag = { change, dragAmount ->
                                 change.consume()
-                                dragPosState.value = change.position
-                                updateDragEnd(change.position)
+                                dragTotal += dragAmount
                             },
                             onDragEnd = {
-                                isDraggingState.value = false
-                                val finalSel = currentSelection
-                                if (finalSel != null) {
-                                    val phrase = extractMultiParagraphPhrase(paragraphs, finalSel)
-                                    if (phrase.isNotEmpty()) {
-                                        requestTranslation(
-                                            textToTranslate = phrase,
-                                            titleToShow = phrase
-                                        )
-                                    }
+                                when {
+                                    dragTotal <= -swipeThresholdPx -> goToPage(pageIndex + 1)
+                                    dragTotal >= swipeThresholdPx -> goToPage(pageIndex - 1)
                                 }
                             },
-                            onDragCancel = {
-                                isDraggingState.value = false
-                            }
-                        )
-                    },
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                item(key = "author") {
-                    Text(
-                        text = book.author,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = readerTextColor.copy(alpha = 0.7f),
-                        textAlign = readerTextAlign,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-
-                items(
-                    count = paragraphs.size,
-                    key = { index -> "para_$index" }
-                ) { index ->
-                    val paragraph = paragraphs[index]
-                    val imageFileName = extractImageMarker(paragraph)
-
-                    if (imageFileName != null) {
-                        if (imagesDir != null) {
-                            BookImageItem(
-                                imageFile = File(imagesDir, imageFileName),
-                                isDark = isDarkReader
-                            )
-                        }
-                    } else {
-                        var startOff: Int? = null
-                        var endOff: Int? = null
-                        if (activeSelection != null && index in activeSelection.startParagraph..activeSelection.endParagraph) {
-                            when {
-                                activeSelection.startParagraph == activeSelection.endParagraph -> {
-                                    startOff = activeSelection.startOffset
-                                    endOff = activeSelection.endOffset
-                                }
-                                index == activeSelection.startParagraph -> {
-                                    startOff = activeSelection.startOffset
-                                    endOff = paragraph.lastIndex
-                                }
-                                index == activeSelection.endParagraph -> {
-                                    startOff = 0
-                                    endOff = activeSelection.endOffset
-                                }
-                                else -> {
-                                    startOff = 0
-                                    endOff = paragraph.lastIndex
-                                }
-                            }
-                        }
-
-                        ReaderParagraph(
-                            paragraph = paragraph,
-                            fontSizeSp = settings.fontSizeSp,
-                            fontFamily = readerFontFamily,
-                            textColor = readerTextColor,
-                            textAlign = readerTextAlign,
-                            startOffset = startOff,
-                            endOffset = endOff,
-                            highlightColor = highlightColor,
-                            onTextLayoutReady = { layout -> paragraphLayouts[index] = layout }
+                            onDragCancel = { dragTotal = 0f }
                         )
                     }
-                }
-            }
-
-            if (showTranslationCard) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = readerCardBg)
-                ) {
-                    Row(
+            ) {
+                if (pages.isEmpty()) {
+                    if (isPaginating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.align(Alignment.Center),
+                            color = readerTextColor
+                        )
+                    }
+                } else {
+                    AnimatedContent(
+                        targetState = pageIndex,
+                        transitionSpec = {
+                            val direction = if (targetState >= initialState) 1 else -1
+                            (slideInHorizontally(tween(220)) { it / 4 * direction } +
+                                    fadeIn(tween(220))) togetherWith
+                                    (slideOutHorizontally(tween(220)) { -it / 4 * direction } +
+                                            fadeOut(tween(220)))
+                        },
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = currentTitle,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = readerCardTextColor,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-
-                            if (isLoading) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier
-                                            .width(16.dp)
-                                            .height(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = readerCardTextColor
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        label = "readerPage"
+                    ) { idx ->
+                        when (val page = pages.getOrNull(idx)) {
+                            is ReaderPage.TextPage -> {
+                                val pageText = remember(page) {
+                                    bookContent.fullText.substring(page.start, page.end)
+                                }
+                                PageTextView(
+                                    pageText = pageText,
+                                    textStyle = textStyle,
+                                    textColor = readerTextColor,
+                                    selection = activeSelection,
+                                    highlightColor = highlightColor,
+                                    onSelectionChange = { currentSelection = it },
+                                    onWordTap = { range ->
+                                        val cleanWord = pageText.substring(range)
+                                            .trim(',', '.', '!', '?', ';', ':', '"', '«', '»', '(', ')', '—')
+                                            .lowercase()
+                                        if (cleanWord.isNotEmpty()) {
+                                            currentSelection = range
+                                            requestTranslation(cleanWord, cleanWord)
+                                        }
+                                    },
+                                    onPhraseSelected = { range ->
+                                        val phrase = pageText.substring(range)
+                                            .replace('\n', ' ')
+                                            .replace(whitespaceRegex, " ")
+                                            .trim()
+                                        if (phrase.isNotEmpty()) {
+                                            requestTranslation(phrase, phrase)
+                                        }
+                                    },
+                                    onEmptyTap = { leftHalf ->
+                                        goToPage(if (leftHalf) pageIndex - 1 else pageIndex + 1)
+                                    }
+                                )
+                            }
+                            is ReaderPage.ImagePage -> {
+                                if (imagesDir != null) {
+                                    ImagePageView(
+                                        imageFile = File(imagesDir, page.fileName),
+                                        onTap = { leftHalf ->
+                                            goToPage(if (leftHalf) pageIndex - 1 else pageIndex + 1)
+                                        }
                                     )
-                                    Spacer(modifier = Modifier.width(8.dp))
+                                }
+                            }
+                            null -> Unit
+                        }
+                    }
+                }
+
+                // Карточка перевода — поверх страницы, чтобы её появление
+                // не меняло размер страницы и не сбивало разбивку
+                if (showTranslationCard) {
+                    Card(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                            .pointerInput(Unit) { detectTapGestures { } },
+                        colors = CardDefaults.cardColors(containerColor = readerCardBg)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = currentTitle,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = readerCardTextColor,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+
+                                if (isLoading) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier
+                                                .width(16.dp)
+                                                .height(16.dp),
+                                            strokeWidth = 2.dp,
+                                            color = readerCardTextColor
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Переводим...",
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = readerCardTextColor
+                                        )
+                                    }
+                                } else {
                                     Text(
-                                        text = "Переводим...",
-                                        style = MaterialTheme.typography.bodyMedium,
+                                        text = translation,
+                                        style = MaterialTheme.typography.bodyLarge,
                                         color = readerCardTextColor
                                     )
                                 }
-                            } else {
+                            }
+
+                            if (canSaveCurrent) {
+                                IconButton(
+                                    onClick = {
+                                        isCurrentSaved = onToggleSaveWord(currentTitle, translation)
+                                    }
+                                ) {
+                                    Text(
+                                        text = if (isCurrentSaved) "★" else "☆",
+                                        style = MaterialTheme.typography.headlineSmall,
+                                        color = if (isCurrentSaved) Color(0xFFFFB300) else readerCardTextColor
+                                    )
+                                }
+                            }
+
+                            IconButton(onClick = { clearSelection() }) {
                                 Text(
-                                    text = translation,
-                                    style = MaterialTheme.typography.bodyLarge,
+                                    text = "✕",
+                                    style = MaterialTheme.typography.titleMedium,
                                     color = readerCardTextColor
                                 )
                             }
                         }
+                    }
+                }
+            }
 
-                        if (canSaveCurrent) {
-                            IconButton(
-                                onClick = {
-                                    isCurrentSaved = onToggleSaveWord(currentTitle, translation)
-                                }
-                            ) {
-                                Text(
-                                    text = if (isCurrentSaved) "★" else "☆",
-                                    style = MaterialTheme.typography.headlineSmall,
-                                    color = if (isCurrentSaved) Color(0xFFFFB300) else readerCardTextColor
-                                )
-                            }
-                        }
-
-                        IconButton(onClick = { clearSelection() }) {
-                            Text(
-                                text = "✕",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = readerCardTextColor
-                            )
-                        }
+            // --- ПРОГРЕСС ЧТЕНИЯ (виден всегда; место зарезервировано сразу,
+            // чтобы появление панели не меняло высоту страницы) ---
+            run {
+                val fraction = if (pages.isEmpty()) 0f else (pageIndex + 1f) / pages.size
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp)
+                        .padding(top = 4.dp, bottom = 8.dp)
+                ) {
+                    LinearProgressIndicator(
+                        progress = { fraction },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp)),
+                        color = readerTextColor.copy(alpha = 0.55f),
+                        trackColor = readerTextColor.copy(alpha = 0.12f)
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = currentChapterTitle,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = readerTextColor.copy(alpha = 0.6f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (pages.isEmpty()) {
+                                "загрузка..."
+                            } else {
+                                "стр. ${pageIndex + 1}/${pages.size} · ${(fraction * 100).toInt()}%"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = readerTextColor.copy(alpha = 0.6f)
+                        )
                     }
                 }
             }
@@ -652,10 +821,9 @@ fun ReaderScreen(
                         modifier = Modifier.padding(vertical = 16.dp)
                     )
                 } else {
-                    val currentParaIndex = (listState.firstVisibleItemIndex - 1).coerceAtLeast(0)
                     var activeChapterIdx = 0
                     book.chapters.forEachIndexed { idx, ch ->
-                        if (ch.paragraphIndex <= currentParaIndex) activeChapterIdx = idx
+                        if (ch.paragraphIndex <= currentFirstParagraph) activeChapterIdx = idx
                     }
 
                     LazyColumn(modifier = Modifier.heightIn(max = 420.dp)) {
@@ -675,11 +843,7 @@ fun ReaderScreen(
                                     .clickable {
                                         showChaptersSheet = false
                                         clearSelection()
-                                        coroutineScope.launch {
-                                            val targetItem = (chapter.paragraphIndex + 1)
-                                                .coerceAtMost(paragraphs.lastIndex + 1)
-                                            listState.scrollToItem(targetItem)
-                                        }
+                                        goToPage(findPageForParagraph(pages, chapter.paragraphIndex))
                                     }
                                     .padding(vertical = 12.dp, horizontal = 8.dp)
                             )
@@ -877,36 +1041,126 @@ fun ReaderScreen(
     }
 }
 
+/**
+ * Одна текстовая страница. Жесты висят прямо на Text, поэтому координаты
+ * тапа/пальца совпадают с координатами текста один-в-один.
+ * Тап по слову — перевод; тап по пустому месту — листание;
+ * долгое нажатие + протяжка — выделение фразы.
+ */
 @Composable
-private fun BookImageItem(
-    imageFile: File,
-    isDark: Boolean
+private fun PageTextView(
+    pageText: String,
+    textStyle: TextStyle,
+    textColor: Color,
+    selection: IntRange?,
+    highlightColor: Color,
+    onSelectionChange: (IntRange?) -> Unit,
+    onWordTap: (IntRange) -> Unit,
+    onPhraseSelected: (IntRange) -> Unit,
+    onEmptyTap: (Boolean) -> Unit
 ) {
-    val bitmap = remember(imageFile.absolutePath) {
-        decodeSampledBitmap(imageFile, reqWidth = 1200, reqHeight = 1800)
-    }
+    var layoutResult by remember(pageText) { mutableStateOf<TextLayoutResult?>(null) }
+    var dragAnchor by remember(pageText) { mutableStateOf<Int?>(null) }
+    val latestSelection by rememberUpdatedState(selection)
+    val haptic = LocalHapticFeedback.current
 
-    if (bitmap != null) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = if (isDark) Color(0xFF2A2A2A) else Color(0x14000000)
-            ) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = "Иллюстрация из книги",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 480.dp)
-                        .clip(RoundedCornerShape(10.dp))
+    val annotated = remember(pageText, selection, highlightColor) {
+        buildAnnotatedString {
+            append(pageText)
+            if (selection != null && !selection.isEmpty()) {
+                addStyle(
+                    style = SpanStyle(background = highlightColor),
+                    start = selection.first.coerceIn(0, pageText.length),
+                    end = (selection.last + 1).coerceIn(0, pageText.length)
                 )
             }
+        }
+    }
+
+    Text(
+        text = annotated,
+        style = textStyle,
+        color = textColor,
+        softWrap = true,
+        overflow = TextOverflow.Clip,
+        onTextLayout = { layoutResult = it },
+        modifier = Modifier
+            .fillMaxWidth()
+            .pointerInput(pageText) {
+                detectTapGestures { pos ->
+                    val layout = layoutResult
+                    val range = if (layout != null) findWordRange(pageText, pos, layout) else null
+                    if (range != null) {
+                        onWordTap(range)
+                    } else {
+                        onEmptyTap(pos.x < size.width / 2f)
+                    }
+                }
+            }
+            .pointerInput(pageText) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = { startPos ->
+                        val layout = layoutResult ?: return@detectDragGesturesAfterLongPress
+                        val range = findWordRange(pageText, startPos, layout)
+                            ?: return@detectDragGesturesAfterLongPress
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        dragAnchor = range.first
+                        onSelectionChange(range)
+                    },
+                    onDrag = { change, _ ->
+                        val layout = layoutResult ?: return@detectDragGesturesAfterLongPress
+                        val anchor = dragAnchor ?: return@detectDragGesturesAfterLongPress
+                        change.consume()
+                        val offset = offsetAtPosition(layout, change.position, pageText.length)
+                        onSelectionChange(minOf(anchor, offset)..maxOf(anchor, offset))
+                    },
+                    onDragEnd = {
+                        dragAnchor = null
+                        val sel = latestSelection
+                        if (sel != null && !sel.isEmpty()) {
+                            onPhraseSelected(sel)
+                        }
+                    },
+                    onDragCancel = {
+                        dragAnchor = null
+                    }
+                )
+            }
+    )
+}
+
+@Composable
+private fun ImagePageView(
+    imageFile: File,
+    onTap: (Boolean) -> Unit
+) {
+    val bitmap = remember(imageFile.absolutePath) {
+        decodeSampledBitmap(imageFile, reqWidth = 1600, reqHeight = 2400)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(imageFile) {
+                detectTapGestures { pos -> onTap(pos.x < size.width / 2f) }
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "Иллюстрация из книги",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(RoundedCornerShape(10.dp))
+            )
+        } else {
+            Text(
+                text = "Не удалось загрузить иллюстрацию",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Color.Gray
+            )
         }
     }
 }
@@ -999,56 +1253,4 @@ private fun ThemeCircle(
             )
         }
     }
-}
-
-private fun normalizeSelection(sel: TextSelection): TextSelection {
-    return if (sel.startParagraph < sel.endParagraph ||
-        (sel.startParagraph == sel.endParagraph && sel.startOffset <= sel.endOffset)
-    ) {
-        sel
-    } else {
-        TextSelection(
-            startParagraph = sel.endParagraph,
-            startOffset = sel.endOffset,
-            endParagraph = sel.startParagraph,
-            endOffset = sel.startOffset
-        )
-    }
-}
-
-@Composable
-private fun ReaderParagraph(
-    paragraph: String,
-    fontSizeSp: Float,
-    fontFamily: androidx.compose.ui.text.font.FontFamily,
-    textColor: Color,
-    textAlign: TextAlign,
-    startOffset: Int?,
-    endOffset: Int?,
-    highlightColor: Color,
-    onTextLayoutReady: (TextLayoutResult) -> Unit
-) {
-    val styledText = remember(paragraph, startOffset, endOffset, highlightColor) {
-        buildAnnotatedString {
-            append(paragraph)
-            if (startOffset != null && endOffset != null && startOffset <= endOffset) {
-                addStyle(
-                    style = SpanStyle(background = highlightColor),
-                    start = startOffset.coerceIn(0, paragraph.length),
-                    end = (endOffset + 1).coerceIn(0, paragraph.length)
-                )
-            }
-        }
-    }
-
-    Text(
-        text = styledText,
-        color = textColor,
-        fontFamily = fontFamily,
-        fontSize = fontSizeSp.sp,
-        lineHeight = (fontSizeSp * 1.45f).sp,
-        textAlign = textAlign,
-        onTextLayout = onTextLayoutReady,
-        modifier = Modifier.fillMaxWidth()
-    )
 }
