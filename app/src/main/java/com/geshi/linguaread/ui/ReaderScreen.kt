@@ -10,6 +10,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,6 +35,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -46,9 +49,12 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -69,6 +75,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -82,6 +90,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,6 +106,7 @@ import com.geshi.linguaread.data.translateText
 import com.geshi.linguaread.model.Book
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.yield
+import kotlin.math.roundToInt
 import java.io.File
 
 // --- МОДЕЛЬ СТРАНИЦ ---
@@ -400,6 +410,7 @@ fun ReaderScreen(
 
     var showChaptersSheet by remember { mutableStateOf(false) }
     var showSettingsSheet by remember { mutableStateOf(false) }
+    var showJumpDialog by remember { mutableStateOf(false) }
 
     val translationCache = remember { mutableStateMapOf<String, String>() }
 
@@ -549,53 +560,107 @@ fun ReaderScreen(
                     )
                 )
             ) {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color.Transparent,
-                        titleContentColor = ReaderChrome.Cream,
-                        navigationIconContentColor = ReaderChrome.Gold
-                    ),
-                    navigationIcon = {
-                        IconButton(onClick = onBackClick) {
-                            Text(
-                                text = "←",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = ReaderChrome.Gold
-                            )
-                        }
-                    },
-                    title = {
-                        Column {
-                            Text(
-                                text = book.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontFamily = FontFamily.Serif,
-                                fontWeight = FontWeight.SemiBold,
-                                color = ReaderChrome.Cream,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (book.author.isNotBlank()) {
+                Column {
+                    TopAppBar(
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = Color.Transparent,
+                            titleContentColor = ReaderChrome.Cream,
+                            navigationIconContentColor = ReaderChrome.Gold
+                        ),
+                        navigationIcon = {
+                            IconButton(onClick = onBackClick) {
                                 Text(
-                                    text = book.author,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = ReaderChrome.Tan,
+                                    text = "←",
+                                    style = MaterialTheme.typography.titleLarge,
+                                    color = ReaderChrome.Gold
+                                )
+                            }
+                        },
+                        title = {
+                            Column {
+                                Text(
+                                    text = book.title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontFamily = FontFamily.Serif,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ReaderChrome.Cream,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (book.author.isNotBlank()) {
+                                    Text(
+                                        text = book.author,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = ReaderChrome.Tan,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        },
+                        actions = {
+                            // Мишень — перейти к странице по номеру или проценту книги.
+                            // Нарисована вручную (Canvas), чтобы стоять ровно по центру
+                            // на одной высоте с шестерёнкой при любом шрифте.
+                            IconButton(onClick = { showJumpDialog = true }) {
+                                Canvas(modifier = Modifier.size(26.dp)) {
+                                    val ringWidth = 2.dp.toPx()
+                                    drawCircle(
+                                        color = ReaderChrome.Gold,
+                                        radius = size.minDimension / 2f - ringWidth / 2f,
+                                        style = Stroke(width = ringWidth)
+                                    )
+                                    drawCircle(
+                                        color = ReaderChrome.Gold,
+                                        radius = size.minDimension / 8f,
+                                        style = Fill
+                                    )
+                                }
+                            }
+                            IconButton(onClick = { showSettingsSheet = true }) {
+                                Text(
+                                    text = "⚙︎",
+                                    fontSize = 22.sp,
+                                    color = ReaderChrome.Gold
+                                )
                             }
                         }
-                    },
-                    actions = {
-                        IconButton(onClick = { showSettingsSheet = true }) {
-                            Text(
-                                text = "⚙︎",
-                                fontSize = 22.sp,
-                                color = ReaderChrome.Gold
+                    )
+
+                    // Тонкая линия-разделитель между шапкой и «Содержанием»
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(1.dp)
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        ReaderChrome.Border.copy(alpha = 0.9f),
+                                        ReaderChrome.Gold.copy(alpha = 0.35f)
+                                    )
+                                )
                             )
-                        }
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showChaptersSheet = true }
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(text = "☰", color = ReaderChrome.Gold, fontSize = 16.sp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Содержание",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.SemiBold,
+                            color = ReaderChrome.GoldBright
+                        )
                     }
-                )
+                }
             }
         }
     ) { innerPadding ->
@@ -604,41 +669,6 @@ fun ReaderScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // --- Блок «Содержание» прямо под шапкой ---
-            Surface(
-                onClick = { showChaptersSheet = true },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 8.dp),
-                shape = RoundedCornerShape(14.dp),
-                color = ReaderChrome.Surface,
-                shadowElevation = 4.dp,
-                border = BorderStroke(
-                    width = 1.dp,
-                    brush = Brush.linearGradient(
-                        listOf(ReaderChrome.Border, ReaderChrome.Gold.copy(alpha = 0.35f))
-                    )
-                )
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(text = "☰", color = ReaderChrome.Gold, fontSize = 16.sp)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Содержание",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontFamily = FontFamily.Serif,
-                        fontWeight = FontWeight.SemiBold,
-                        color = ReaderChrome.GoldBright
-                    )
-                }
-            }
-
             // --- ОБЛАСТЬ СТРАНИЦЫ ---
             Box(
                 modifier = Modifier
@@ -1156,6 +1186,19 @@ fun ReaderScreen(
             }
         }
     }
+
+    // --- ОКНО ПЕРЕХОДА ПО НОМЕРУ СТРАНИЦЫ ИЛИ ПРОЦЕНТУ ---
+    if (showJumpDialog) {
+        JumpToPageDialog(
+            pageCount = pages.size,
+            currentPageIndex = pageIndex,
+            onDismiss = { showJumpDialog = false },
+            onJump = { target ->
+                clearSelection()
+                goToPage(target)
+            }
+        )
+    }
 }
 
 /**
@@ -1363,4 +1406,184 @@ private fun ThemeCircle(
             )
         }
     }
+}
+
+// ==================== ПЕРЕХОД ПО СТРАНИЦЕ / ПРОЦЕНТУ ====================
+
+private enum class JumpMode(val title: String) {
+    PAGE("Страница"),
+    PERCENT("Проценты")
+}
+
+/**
+ * Диалог «Перейти к месту в книге».
+ * Можно ввести номер страницы (1..N) или процент прочитанного (0–100) —
+ * читалка перелистнёт ровно туда, куда указал пользователь.
+ */
+@Composable
+private fun JumpToPageDialog(
+    pageCount: Int,
+    currentPageIndex: Int,
+    onDismiss: () -> Unit,
+    onJump: (Int) -> Unit
+) {
+    var mode by remember { mutableStateOf(JumpMode.PAGE) }
+    var input by remember { mutableStateOf("") }
+
+    val pagesReady = pageCount > 0
+    val currentPercent = if (pagesReady) {
+        (((currentPageIndex + 1f) / pageCount) * 100f).roundToInt()
+    } else {
+        0
+    }
+
+    val number = input.toIntOrNull()
+    // Индекс страницы, куда нужно перейти (null — введено что-то некорректное)
+    val targetIndex: Int? = when {
+        !pagesReady || number == null -> null
+        mode == JumpMode.PAGE ->
+            if (number in 1..pageCount) number - 1 else null
+        else ->
+            if (number in 0..100) {
+                ((number / 100f) * (pageCount - 1)).roundToInt()
+            } else {
+                null
+            }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ReaderChrome.SurfaceLight,
+        titleContentColor = ReaderChrome.GoldBright,
+        textContentColor = ReaderChrome.Cream,
+        title = {
+            Text(
+                text = "Перейти к месту в книге",
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Column {
+                Text(
+                    text = if (pagesReady) {
+                        "Сейчас: стр. ${currentPageIndex + 1} из $pageCount ($currentPercent%)"
+                    } else {
+                        "Страницы ещё загружаются — подождите немного."
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ReaderChrome.Tan
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Переключатель: вводим номер страницы или проценты
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    JumpMode.entries.forEach { option ->
+                        val isSelected = (mode == option)
+                        if (isSelected) {
+                            Button(
+                                onClick = { mode = option },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = ReaderChrome.Gold,
+                                    contentColor = Color(0xFF2B1E12)
+                                )
+                            ) {
+                                Text(
+                                    text = option.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1
+                                )
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = { mode = option },
+                                modifier = Modifier.weight(1f),
+                                colors = ButtonDefaults.outlinedButtonColors(
+                                    contentColor = ReaderChrome.Cream
+                                ),
+                                border = BorderStroke(1.dp, ReaderChrome.Border)
+                            ) {
+                                Text(
+                                    text = option.title,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = if (mode == JumpMode.PAGE) "Номер страницы" else "Проценты",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = ReaderChrome.Tan
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { typed ->
+                        input = typed.filter { it.isDigit() }.take(4)
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
+                    suffix = {
+                        if (mode == JumpMode.PERCENT) {
+                            Text("%", color = Color(0xFF5A4632))
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    colors = TextFieldDefaults.colors(
+                        focusedTextColor = Color.Black,
+                        unfocusedTextColor = Color.Black,
+                        focusedContainerColor = Color.White,
+                        unfocusedContainerColor = Color.White,
+                        focusedIndicatorColor = ReaderChrome.Gold,
+                        unfocusedIndicatorColor = ReaderChrome.Border,
+                        cursorColor = Color(0xFF372817)
+                    )
+                )
+
+                if (pagesReady && input.isNotEmpty() && targetIndex == null) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (mode == JumpMode.PAGE) {
+                            "Введите номер от 1 до $pageCount"
+                        } else {
+                            "Введите число от 0 до 100"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Color(0xFFE07856)
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    targetIndex?.let(onJump)
+                    onDismiss()
+                },
+                enabled = (targetIndex != null)
+            ) {
+                Text(
+                    text = "Перейти",
+                    color = if (targetIndex != null) ReaderChrome.Gold else ReaderChrome.Tan,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(text = "Отмена", color = ReaderChrome.Gold)
+            }
+        }
+    )
 }
