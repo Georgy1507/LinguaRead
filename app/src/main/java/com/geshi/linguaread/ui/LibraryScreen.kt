@@ -11,6 +11,7 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +27,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -43,11 +45,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.geshi.linguaread.data.importBook
 import com.geshi.linguaread.model.Book
 import com.geshi.linguaread.ui.theme.LinguaReadTheme
@@ -57,6 +63,20 @@ import com.geshi.linguaread.ui.theme.LinguaReadTheme
  * Это стандартный Android-провайдер, разрешения на него не нужны.
  */
 private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
+
+// Тёмно-жёлтая + коричневая гамма библиотеки
+private object LibraryPalette {
+    val BackgroundTop = Color(0xFF2B1E12)
+    val BackgroundBottom = Color(0xFF1B120A)
+    val Surface = Color(0xFF372817)
+    val SurfaceLight = Color(0xFF40301C)
+    val Border = Color(0xFF7A5A2E)
+    val Gold = Color(0xFFD9A648)
+    val GoldBright = Color(0xFFECC97E)
+    val Cream = Color(0xFFF1E4C8)
+    val Tan = Color(0xFFB99B6B)
+    val Danger = Color(0xFFE07856)
+}
 
 @Composable
 fun LibraryScreen(
@@ -92,9 +112,38 @@ fun LibraryScreen(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(
+                Brush.verticalGradient(
+                    listOf(LibraryPalette.BackgroundTop, LibraryPalette.BackgroundBottom)
+                )
+            )
             .windowInsetsPadding(WindowInsets.systemBars)
     ) {
+        // --- Шапка приложения ---
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = "📖", fontSize = 26.sp)
+            Spacer(modifier = Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "LinguaRead",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold,
+                    color = LibraryPalette.GoldBright
+                )
+                Text(
+                    text = "личная библиотека",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = LibraryPalette.Tan
+                )
+            }
+        }
+
         // ==================== БЛОК 1/3 ====================
 
         Column(
@@ -103,12 +152,7 @@ fun LibraryScreen(
                 .weight(1f)
                 .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 10.dp)
         ) {
-            Text(
-                text = "Открыть книгу из файловой системы",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            SectionHeading(title = "Открыть книгу")
 
             Spacer(modifier = Modifier.height(10.dp))
 
@@ -119,6 +163,7 @@ fun LibraryScreen(
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 StorageTile(
+                    icon = "💾",
                     title = "SD-карта",
                     subtitle = "внешняя память",
                     modifier = Modifier.weight(1f),
@@ -133,6 +178,7 @@ fun LibraryScreen(
                 )
 
                 StorageTile(
+                    icon = "📁",
                     title = "Память телефона",
                     subtitle = "внутренняя память",
                     modifier = Modifier.weight(1f),
@@ -143,13 +189,8 @@ fun LibraryScreen(
             }
         }
 
-        // Тонкая разделительная линия между блоками
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(1.dp)
-                .background(MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f))
-        )
+        // Декоративный разделитель между блоками
+        OrnamentDivider()
 
         // ==================== БЛОК 2/3 ====================
 
@@ -158,23 +199,19 @@ fun LibraryScreen(
                 .fillMaxWidth()
                 .weight(2f)
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 8.dp, top = 14.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Читаю сейчас",
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f)
-                )
-                TextButton(onClick = onOpenVocabulary) {
-                    Text(text = "Словарь")
+            SectionHeading(
+                title = "Читаю сейчас",
+                modifier = Modifier.padding(start = 16.dp, end = 8.dp, top = 4.dp),
+                trailing = {
+                    TextButton(onClick = onOpenVocabulary) {
+                        Text(
+                            text = "📚 Словарь",
+                            color = LibraryPalette.Gold,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 }
-            }
+            )
 
             if (books.isEmpty()) {
                 Box(
@@ -184,16 +221,21 @@ fun LibraryScreen(
                     contentAlignment = Alignment.Center
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "📖", fontSize = 44.sp)
+                        Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = "Пока ничего не открыто",
-                            style = MaterialTheme.typography.titleMedium
+                            style = MaterialTheme.typography.titleMedium,
+                            fontFamily = FontFamily.Serif,
+                            fontWeight = FontWeight.SemiBold,
+                            color = LibraryPalette.Cream
                         )
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = "Выбери книгу сверху — она появится здесь.\n" +
                                     "Поддерживаются .fb2, .epub, .docx, .txt, .mobi, .azw и ZIP-архивы",
                             style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = LibraryPalette.Tan,
                             textAlign = TextAlign.Center
                         )
                     }
@@ -201,7 +243,7 @@ fun LibraryScreen(
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 16.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     // Ключ ВСЕГДА уникален: даже если из базы придёт id = 0,
@@ -228,7 +270,16 @@ fun LibraryScreen(
     if (bookToDelete != null) {
         AlertDialog(
             onDismissRequest = { bookPendingDelete = null },
-            title = { Text(text = "Удалить книгу?") },
+            containerColor = LibraryPalette.SurfaceLight,
+            titleContentColor = LibraryPalette.GoldBright,
+            textContentColor = LibraryPalette.Cream,
+            title = {
+                Text(
+                    text = "Удалить книгу?",
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 Text(
                     text = "«${bookToDelete.title}» пропадёт из библиотеки вместе с текстом, " +
@@ -245,13 +296,17 @@ fun LibraryScreen(
                 ) {
                     Text(
                         text = "Удалить",
-                        color = MaterialTheme.colorScheme.error
+                        color = LibraryPalette.Danger,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { bookPendingDelete = null }) {
-                    Text(text = "Отмена")
+                    Text(
+                        text = "Отмена",
+                        color = LibraryPalette.Gold
+                    )
                 }
             }
         )
@@ -259,10 +314,97 @@ fun LibraryScreen(
 }
 
 /**
- * Плитка раздела памяти: крупная кнопка с названием и подписью.
+ * Заголовок раздела: золотая звёздочка, книжный шрифт и затухающая линия снизу.
+ */
+@Composable
+private fun SectionHeading(
+    title: String,
+    modifier: Modifier = Modifier,
+    trailing: @Composable (() -> Unit)? = null
+) {
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "✦",
+                color = LibraryPalette.Gold,
+                fontSize = 14.sp
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontFamily = FontFamily.Serif,
+                fontWeight = FontWeight.Bold,
+                color = LibraryPalette.GoldBright,
+                modifier = Modifier.weight(1f)
+            )
+            if (trailing != null) {
+                trailing()
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            LibraryPalette.Gold.copy(alpha = 0.7f),
+                            LibraryPalette.Gold.copy(alpha = 0.05f)
+                        )
+                    )
+                )
+        )
+    }
+}
+
+/**
+ * Декоративный разделитель: две затухающие линии с ромбом посередине.
+ */
+@Composable
+private fun OrnamentDivider() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 24.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(Color.Transparent, LibraryPalette.Border)
+                    )
+                )
+        )
+        Text(
+            text = "❖",
+            color = LibraryPalette.Gold,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(horizontal = 10.dp)
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(LibraryPalette.Border, Color.Transparent)
+                    )
+                )
+        )
+    }
+}
+
+/**
+ * Плитка раздела памяти: коричневая карточка с золотой каймой.
  */
 @Composable
 private fun StorageTile(
+    icon: String,
     title: String,
     subtitle: String,
     modifier: Modifier = Modifier,
@@ -275,7 +417,16 @@ private fun StorageTile(
             .clip(shape)
             .clickable(onClick = onClick),
         shape = shape,
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)
+        color = LibraryPalette.Surface,
+        border = BorderStroke(
+            width = 1.dp,
+            brush = Brush.linearGradient(
+                listOf(
+                    LibraryPalette.Border,
+                    LibraryPalette.Gold.copy(alpha = 0.35f)
+                )
+            )
+        )
     ) {
         Column(
             modifier = Modifier
@@ -284,24 +435,28 @@ private fun StorageTile(
             verticalArrangement = Arrangement.SpaceBetween
         ) {
             Column {
+                Text(text = icon, fontSize = 22.sp)
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleMedium,
+                    fontFamily = FontFamily.Serif,
                     fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = LibraryPalette.Cream
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = LibraryPalette.Tan
                 )
             }
 
             Text(
                 text = "Выбрать файл  ›",
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.primary
+                fontWeight = FontWeight.SemiBold,
+                color = LibraryPalette.Gold
             )
         }
     }

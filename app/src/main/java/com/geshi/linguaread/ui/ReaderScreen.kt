@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -30,11 +31,12 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.BottomSheetDefaults
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -45,8 +47,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -78,6 +80,7 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextAlign
@@ -138,6 +141,17 @@ private sealed interface ReaderPage {
 }
 
 private val whitespaceRegex = Regex("\\s+")
+
+// Коричневая шапка, блок «Содержание» и листы настроек — в гамме библиотеки
+private object ReaderChrome {
+    val Surface = Color(0xFF372817)
+    val SurfaceLight = Color(0xFF40301C)
+    val Border = Color(0xFF7A5A2E)
+    val Gold = Color(0xFFD9A648)
+    val GoldBright = Color(0xFFECC97E)
+    val Cream = Color(0xFFF1E4C8)
+    val Tan = Color(0xFFB99B6B)
+}
 
 private fun extractImageMarker(paragraph: String): String? {
     if (paragraph.startsWith("[[IMG:") && paragraph.endsWith("]]")) {
@@ -525,49 +539,64 @@ fun ReaderScreen(
     Scaffold(
         containerColor = readerBackground,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = readerBackground,
-                    titleContentColor = readerTextColor,
-                    navigationIconContentColor = readerTextColor
-                ),
-                navigationIcon = {
-                    IconButton(onClick = onBackClick) {
-                        Text(
-                            text = "←",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = readerTextColor
-                        )
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = book.title,
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        if (book.author.isNotBlank()) {
+            Surface(
+                color = ReaderChrome.Surface,
+                shadowElevation = 10.dp,
+                border = BorderStroke(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(ReaderChrome.Border, ReaderChrome.Gold.copy(alpha = 0.35f))
+                    )
+                )
+            ) {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = Color.Transparent,
+                        titleContentColor = ReaderChrome.Cream,
+                        navigationIconContentColor = ReaderChrome.Gold
+                    ),
+                    navigationIcon = {
+                        IconButton(onClick = onBackClick) {
                             Text(
-                                text = book.author,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = readerTextColor.copy(alpha = 0.6f),
+                                text = "←",
+                                style = MaterialTheme.typography.titleLarge,
+                                color = ReaderChrome.Gold
+                            )
+                        }
+                    },
+                    title = {
+                        Column {
+                            Text(
+                                text = book.title,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontFamily = FontFamily.Serif,
+                                fontWeight = FontWeight.SemiBold,
+                                color = ReaderChrome.Cream,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
+                            if (book.author.isNotBlank()) {
+                                Text(
+                                    text = book.author,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = ReaderChrome.Tan,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { showSettingsSheet = true }) {
+                            Text(
+                                text = "⚙︎",
+                                fontSize = 22.sp,
+                                color = ReaderChrome.Gold
+                            )
                         }
                     }
-                },
-                actions = {
-                    TextButton(onClick = { showChaptersSheet = true }) {
-                        Text(text = "Главы", color = readerTextColor)
-                    }
-                    TextButton(onClick = { showSettingsSheet = true }) {
-                        Text(text = "Aa", color = readerTextColor, fontWeight = FontWeight.Bold)
-                    }
-                }
-            )
+                )
+            }
         }
     ) { innerPadding ->
         Column(
@@ -575,6 +604,41 @@ fun ReaderScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            // --- Блок «Содержание» прямо под шапкой ---
+            Surface(
+                onClick = { showChaptersSheet = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                shape = RoundedCornerShape(14.dp),
+                color = ReaderChrome.Surface,
+                shadowElevation = 4.dp,
+                border = BorderStroke(
+                    width = 1.dp,
+                    brush = Brush.linearGradient(
+                        listOf(ReaderChrome.Border, ReaderChrome.Gold.copy(alpha = 0.35f))
+                    )
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(text = "☰", color = ReaderChrome.Gold, fontSize = 16.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Содержание",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontFamily = FontFamily.Serif,
+                        fontWeight = FontWeight.SemiBold,
+                        color = ReaderChrome.GoldBright
+                    )
+                }
+            }
+
             // --- ОБЛАСТЬ СТРАНИЦЫ ---
             Box(
                 modifier = Modifier
@@ -651,19 +715,13 @@ fun ReaderScreen(
                                         if (phrase.isNotEmpty()) {
                                             requestTranslation(phrase, phrase)
                                         }
-                                    },
-                                    onEmptyTap = { leftHalf ->
-                                        goToPage(if (leftHalf) pageIndex - 1 else pageIndex + 1)
                                     }
                                 )
                             }
                             is ReaderPage.ImagePage -> {
                                 if (imagesDir != null) {
                                     ImagePageView(
-                                        imageFile = File(imagesDir, page.fileName),
-                                        onTap = { leftHalf ->
-                                            goToPage(if (leftHalf) pageIndex - 1 else pageIndex + 1)
-                                        }
+                                        imageFile = File(imagesDir, page.fileName)
                                     )
                                 }
                             }
@@ -800,7 +858,14 @@ fun ReaderScreen(
 
     // --- ОКНО ОГЛАВЛЕНИЯ ---
     if (showChaptersSheet) {
-        ModalBottomSheet(onDismissRequest = { showChaptersSheet = false }) {
+        ModalBottomSheet(
+            onDismissRequest = { showChaptersSheet = false },
+            containerColor = ReaderChrome.SurfaceLight,
+            contentColor = ReaderChrome.Cream,
+            dragHandle = {
+                BottomSheetDefaults.DragHandle(color = ReaderChrome.Gold.copy(alpha = 0.6f))
+            }
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -809,7 +874,10 @@ fun ReaderScreen(
             ) {
                 Text(
                     text = "Оглавление",
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold,
+                    color = ReaderChrome.GoldBright
                 )
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -817,7 +885,7 @@ fun ReaderScreen(
                     Text(
                         text = "В этой книге оглавление не найдено.",
                         style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = ReaderChrome.Tan,
                         modifier = Modifier.padding(vertical = 16.dp)
                     )
                 } else {
@@ -833,9 +901,9 @@ fun ReaderScreen(
                                 text = chapter.title,
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = if (isCurrent) {
-                                    MaterialTheme.colorScheme.primary
+                                    ReaderChrome.Gold
                                 } else {
-                                    MaterialTheme.colorScheme.onSurface
+                                    ReaderChrome.Cream
                                 },
                                 fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier
@@ -856,7 +924,14 @@ fun ReaderScreen(
 
     // --- ОКНО НАСТРОЕК ШРИФТА И ТЕМЫ ---
     if (showSettingsSheet) {
-        ModalBottomSheet(onDismissRequest = { showSettingsSheet = false }) {
+        ModalBottomSheet(
+            onDismissRequest = { showSettingsSheet = false },
+            containerColor = ReaderChrome.SurfaceLight,
+            contentColor = ReaderChrome.Cream,
+            dragHandle = {
+                BottomSheetDefaults.DragHandle(color = ReaderChrome.Gold.copy(alpha = 0.6f))
+            }
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -866,7 +941,10 @@ fun ReaderScreen(
             ) {
                 Text(
                     text = "Настройки чтения",
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    fontFamily = FontFamily.Serif,
+                    fontWeight = FontWeight.Bold,
+                    color = ReaderChrome.GoldBright
                 )
 
                 Row(
@@ -874,18 +952,28 @@ fun ReaderScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(text = "Размер текста", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "Размер текста",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = ReaderChrome.Cream
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         OutlinedButton(
                             onClick = {
                                 val newSize = (settings.fontSizeSp - 2f).coerceAtLeast(14f)
                                 onSettingsChange(settings.copy(fontSizeSp = newSize))
-                            }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = ReaderChrome.Gold
+                            ),
+                            border = BorderStroke(1.dp, ReaderChrome.Border)
                         ) { Text("A-") }
 
                         Text(
                             text = "${settings.fontSizeSp.toInt()}",
                             style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = ReaderChrome.GoldBright,
                             modifier = Modifier.padding(horizontal = 14.dp)
                         )
 
@@ -893,14 +981,22 @@ fun ReaderScreen(
                             onClick = {
                                 val newSize = (settings.fontSizeSp + 2f).coerceAtMost(28f)
                                 onSettingsChange(settings.copy(fontSizeSp = newSize))
-                            }
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = ReaderChrome.Gold
+                            ),
+                            border = BorderStroke(1.dp, ReaderChrome.Border)
                         ) { Text("A+") }
                     }
                 }
 
                 // --- ВЫРАВНИВАНИЕ ТЕКСТА ---
                 Column {
-                    Text(text = "Выравнивание", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "Выравнивание",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = ReaderChrome.Cream
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
 
                     Row(
@@ -913,7 +1009,11 @@ fun ReaderScreen(
                                 Button(
                                     onClick = { onSettingsChange(settings.copy(textAlign = align)) },
                                     modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = ReaderChrome.Gold,
+                                        contentColor = Color(0xFF2B1E12)
+                                    )
                                 ) {
                                     Text(
                                         text = align.title,
@@ -926,7 +1026,11 @@ fun ReaderScreen(
                                 OutlinedButton(
                                     onClick = { onSettingsChange(settings.copy(textAlign = align)) },
                                     modifier = Modifier.weight(1f),
-                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = ReaderChrome.Cream
+                                    ),
+                                    border = BorderStroke(1.dp, ReaderChrome.Border)
                                 ) {
                                     Text(
                                         text = align.title,
@@ -943,7 +1047,8 @@ fun ReaderScreen(
                 Column {
                     Text(
                         text = "Тема: ${settings.themeMode.title}",
-                        style = MaterialTheme.typography.bodyLarge
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = ReaderChrome.Cream
                     )
                     Spacer(modifier = Modifier.height(10.dp))
 
@@ -985,7 +1090,11 @@ fun ReaderScreen(
                 }
 
                 Column {
-                    Text(text = "Шрифт", style = MaterialTheme.typography.bodyLarge)
+                    Text(
+                        text = "Шрифт",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = ReaderChrome.Cream
+                    )
                     Spacer(modifier = Modifier.height(8.dp))
 
                     LazyColumn(
@@ -1005,7 +1114,11 @@ fun ReaderScreen(
                                         Button(
                                             onClick = { onSettingsChange(settings.copy(fontStyle = styleOption)) },
                                             modifier = Modifier.weight(1f),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = ReaderChrome.Gold,
+                                                contentColor = Color(0xFF2B1E12)
+                                            )
                                         ) {
                                             Text(
                                                 text = styleOption.title,
@@ -1018,7 +1131,11 @@ fun ReaderScreen(
                                         OutlinedButton(
                                             onClick = { onSettingsChange(settings.copy(fontStyle = styleOption)) },
                                             modifier = Modifier.weight(1f),
-                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
+                                            colors = ButtonDefaults.outlinedButtonColors(
+                                                contentColor = ReaderChrome.Cream
+                                            ),
+                                            border = BorderStroke(1.dp, ReaderChrome.Border)
                                         ) {
                                             Text(
                                                 text = styleOption.title,
@@ -1044,7 +1161,8 @@ fun ReaderScreen(
 /**
  * Одна текстовая страница. Жесты висят прямо на Text, поэтому координаты
  * тапа/пальца совпадают с координатами текста один-в-один.
- * Тап по слову — перевод; тап по пустому месту — листание;
+ * Тап по слову — перевод; тап по пустому месту ничего не делает
+ * (листание — только свайпом влево-вправо);
  * долгое нажатие + протяжка — выделение фразы.
  */
 @Composable
@@ -1056,8 +1174,7 @@ private fun PageTextView(
     highlightColor: Color,
     onSelectionChange: (IntRange?) -> Unit,
     onWordTap: (IntRange) -> Unit,
-    onPhraseSelected: (IntRange) -> Unit,
-    onEmptyTap: (Boolean) -> Unit
+    onPhraseSelected: (IntRange) -> Unit
 ) {
     var layoutResult by remember(pageText) { mutableStateOf<TextLayoutResult?>(null) }
     var dragAnchor by remember(pageText) { mutableStateOf<Int?>(null) }
@@ -1092,8 +1209,6 @@ private fun PageTextView(
                     val range = if (layout != null) findWordRange(pageText, pos, layout) else null
                     if (range != null) {
                         onWordTap(range)
-                    } else {
-                        onEmptyTap(pos.x < size.width / 2f)
                     }
                 }
             }
@@ -1131,19 +1246,14 @@ private fun PageTextView(
 
 @Composable
 private fun ImagePageView(
-    imageFile: File,
-    onTap: (Boolean) -> Unit
+    imageFile: File
 ) {
     val bitmap = remember(imageFile.absolutePath) {
         decodeSampledBitmap(imageFile, reqWidth = 1600, reqHeight = 2400)
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .pointerInput(imageFile) {
-                detectTapGestures { pos -> onTap(pos.x < size.width / 2f) }
-            },
+        modifier = Modifier.fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
         if (bitmap != null) {
@@ -1234,9 +1344,9 @@ private fun ThemeCircle(
             .border(
                 width = if (isSelected) 3.dp else 1.dp,
                 color = if (isSelected) {
-                    MaterialTheme.colorScheme.primary
+                    ReaderChrome.Gold
                 } else {
-                    Color.Gray.copy(alpha = 0.5f)
+                    ReaderChrome.Border.copy(alpha = 0.6f)
                 },
                 shape = CircleShape
             )
