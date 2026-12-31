@@ -760,6 +760,16 @@ fun ReaderScreen(
                     }
                 }
 
+                // Пока карточка перевода открыта, тап в любом месте страницы
+                // (мимо самой карточки) закрывает её
+                if (showTranslationCard) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .pointerInput(Unit) { detectTapGestures { clearSelection() } }
+                    )
+                }
+
                 // Карточка перевода — поверх страницы, чтобы её появление
                 // не меняло размер страницы и не сбивало разбивку
                 if (showTranslationCard) {
@@ -768,7 +778,7 @@ fun ReaderScreen(
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
                             .padding(16.dp)
-                            .pointerInput(Unit) { detectTapGestures { } },
+                            .pointerInput(Unit) { detectTapGestures { clearSelection() } },
                         colors = CardDefaults.cardColors(containerColor = readerCardBg)
                     ) {
                         Row(
